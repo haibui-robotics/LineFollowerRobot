@@ -1,17 +1,25 @@
 /*
  * ============================================================================
  *  ROBOT DÒ LINE TỐC ĐỘ CAO - HUST ROBOTICS COMPETITION 2026 & MAP BẤT KỲ
- *  BẢN V1.1: HỖ TRỢ 2 CHẾ ĐỘ LƯU NVS:
+ *  BẢN V1.2: TÍCH HỢP OLED SSD1306 (0x3C) + CẢM BIẾN KHOẢNG CÁCH VL53L0X (0x29)
+ *            TRÊN BUS I2C (SDA=GPIO23, SCL=GPIO15), NÉ / DỪNG VẬT CẢN TRÊN LINE,
+ *            GIAO DIỆN OLED KHÔNG TRỄ LOOP 200Hz, HỖ TRỢ XE NGẮN SENSOR_OFFSET_MM
  *    - freemap=0 (Mặc định): Sa bàn chuẩn HUST 2026 (MAP_SCALE 0.85/1.00)
- *    - freemap=1 (FREE_MAP): Map bất kỳ Dễ/Khó (góc vuông 90° không bo,
- *      nhánh nhiễu chữ T, ngã tư chữ X, cua gắt R80, đảo màu bất kỳ,
- *      đứt line cong/thẳng theo độ cong encoder, tự dừng ô đích trắng/vạch đen)
- *  Encoder: ENABLE_ENCODERS = true (cần nối đủ 2 encoder)
+ *    - freemap=1 (FREE_MAP): Map bất kỳ Dễ/Khó (góc 90°, T/X, R80, đảo màu, đứt line)
+ *    - Thư viện cần cài trong Arduino IDE:
+ *        1. Adafruit GFX Library
+ *        2. Adafruit SSD1306
+ *        3. Adafruit VL53L0X
+ *  LƯU Ý PHẦN CỨNG: GPIO23 nay dùng làm I2C SDA -> nối cứng chân STBY của TB6612FNG lên 3.3V!
  * ============================================================================
  */
 
 #include <Arduino.h>
 #include <Preferences.h>
+#include <Wire.h>
+#include <Adafruit_GFX.h>
+#include <Adafruit_SSD1306.h>
+#include <Adafruit_VL53L0X.h>
 #include <driver/gpio.h>
 #include <soc/soc.h>
 #include <soc/gpio_reg.h>
@@ -43,6 +51,15 @@ bool USE_FREE_MAP          = false;  // false: Sa bàn HUST 2026 | true: Map b�
 uint8_t FREE_FINISH_MODE   = 1;      // 0: Tắt dừng đích | 1: Dừng ô trắng viền đen HOẶC vạch đen dày | 2: Chỉ vạch đen dày
 float FREE_BASE_SPEED      = 780.0f; // Tốc độ chuẩn FREE_MAP (mm/s, nhân theo Mode 1/2/3; lệnh fv=)
 
+// Cấu hình OLED & Cảm biến vật cản VL53L0X (lưu NVS)
+bool    ENABLE_OLED        = true;
+bool    ENABLE_VL53L0X     = true;
+uint8_t OBS_MODE           = 2;      // 0: Tắt | 1: Dừng chờ | 2: Né vòng quay lại line (HUST Shortcut tự tông hộp) | 3: Chỉ tông hộp Shortcut
+int     OBS_TRIG_MM        = 160;    // Khoảng cách phát hiện vật cản (mm, lệnh obsd=)
+int8_t  OBS_SIDE           = 1;      // +1: né sang PHẢI | -1: né sang TRÁI (lệnh obsside=1/-1)
+float   OBS_OUT_MM         = 220.0f; // Quãng đi chéo tách khỏi line khi né (mm, lệnh obsout=)
+float   OBS_PASS_MM        = 260.0f; // Quãng đi song song vượt chiều dài vật cản (mm, lệnh obspass=)
+
 bool USE_HONEYCOMB_ROUTE_A = true;   // true: Phương án A | false: Phương án B
 bool ENABLE_FEEDFORWARD    = true;
 bool ENABLE_SPEED_PLANNER  = true;
@@ -52,7 +69,6 @@ bool ENABLE_TRACKING_GATE  = true;
 bool USE_ENCODER_PI        = true;
 bool ENABLE_FINISH_STOP    = true;
 bool ENABLE_STALL_RECOVERY = true;
-bool ENABLE_E18_SENSOR     = false;
 
 const bool ACTIVE_ON_BLACK = false;  // false: line đen ADC THẤP, nền trắng CAO
 
@@ -92,13 +108,18 @@ const int LINE_PINS[8] = {36, 39, 34, 35, 32, 33, 25, 26};
 const float WEIGHTS[8] = {-3.5f, -2.5f, -1.5f, -0.5f, 0.5f, 1.5f, 2.5f, 3.5f};
 
 // TB6612FNG (đã đổi đúng cặp chân chiều AIN1/2 <-> BIN1/2 khớp PWMA trái & PWMB phải)
+// LƯU Ý: Chân STBY trên TB6612FNG nối cứng lên 3.3V để nhường GPIO23 cho I2C SDA
 const int AIN1 = 18;
 const int AIN2 = 21;
 const int PWMA = 14;
 const int BIN1 = 22;
 const int BIN2 = 19;
 const int PWMB = 27;
-const int STBY = 23;
+
+// I2C chung cho OLED 0.96" SSD1306 (0x3C) & Cảm biến laser VL53L0X (0x29)
+const int I2C_SDA = 23;
+const int I2C_SCL = 15;
+const uint8_t OLED_ADDR = 0x3C;
 
 // 2 Encoder 4x
 const int ENC_L_A = 4;
@@ -106,12 +127,11 @@ const int ENC_L_B = 5;    // GPIO5 là chân strapping (dùng input được, tr
 const int ENC_R_A = 16;
 const int ENC_R_B = 17;
 
-// Nút nhấn, LED, cảm biến vật cản E18
+// Nút nhấn & LED
 // LƯU Ý: GPIO12 / GPIO2 / GPIO15 là chân strapping, không giữ nút / kéo mức cao ngoài lúc cấp nguồn
 const int BTN_START_CALIB = 13;
 const int BTN_MODE        = 12;
 const int LED_PIN         = 2;
-const int E18_PIN         = 15;
 
 const int PWM_FREQ = 5000;
 const int PWM_RES  = 8;
@@ -454,6 +474,30 @@ uint8_t freeLostCnt    = 0;     // số chu kỳ liên tiếp mất line sau khi
 float   freeAllDarkMM  = 0.0f;  // quãng đường cả >=7 mắt đen liên tục (nhận diện vạch đích đen dày)
 float   kappaLive      = 0.0f;  // độ cong tức thời ước lượng từ encoder (rad/m, dương = cua TRÁI)
 
+// Đối tượng & trạng thái OLED SSD1306 + VL53L0X
+Adafruit_SSD1306 display(128, 64, &Wire, -1);
+Adafruit_VL53L0X lox;
+bool          oledOk             = false;
+bool          tofOk              = false;
+uint16_t      tofDistMM          = 2000;
+bool          tofValid           = false;
+uint8_t       tofNearCnt         = 0;
+unsigned long lastTofPollMs      = 0;
+unsigned long lastOledMs         = 0;
+float         lastIrNorm[8]      = {0};
+float         lastRunDistMM      = 0.0f;
+float         lastRunSec         = 0.0f;
+char          lastStopReason[24] = "READY";
+
+// Trạng thái né / dừng vật cản (VL53L0X)
+uint8_t       obsStage           = 0;     // 0: bình thường | 1: phanh | 2: xoay ra | 3: tiến ra | 4: xoay song song | 5: vượt hộp | 6: xoay vào | 7: tìm line | 8: chỉnh thẳng
+float         obsStageT          = 0.0f;
+float         obsBaseHead        = 0.0f;
+float         obsStartMM         = 0.0f;
+bool          obsPaused          = false;
+unsigned long obsClearSinceMs    = 0;
+unsigned long obsCooldownUntilMs = 0;
+
 unsigned long stallStartMs   = 0;
 unsigned long reverseUntilMs = 0;
 uint8_t       stallRetries   = 0;
@@ -542,6 +586,11 @@ void saveConfigToNVS() {
     prefs.putBool("freeMap", USE_FREE_MAP);
     prefs.putUChar("fStop", FREE_FINISH_MODE);
     prefs.putFloat("freeV", FREE_BASE_SPEED);
+    prefs.putUChar("obsMode", OBS_MODE);
+    prefs.putInt("obsTrig", OBS_TRIG_MM);
+    prefs.putChar("obsSide", OBS_SIDE);
+    prefs.putFloat("obsOut", OBS_OUT_MM);
+    prefs.putFloat("obsPass", OBS_PASS_MM);
     prefs.putBool("routeA", USE_HONEYCOMB_ROUTE_A);
     prefs.putFloat("mapSc", MAP_SCALE);
     prefs.putFloat("sensX", SENSOR_OFFSET_MM);
@@ -589,6 +638,11 @@ void loadConfigFromNVS() {
     int   vPivMin = prefs.getInt("pivMin", DEFAULT_PWM_PIVOT_MIN);
     uint8_t vFStop = prefs.getUChar("fStop", 1);
     float vFreeV  = prefs.getFloat("freeV", 780.0f);
+    uint8_t vObsM = prefs.getUChar("obsMode", 2);
+    int   vObsTr  = prefs.getInt("obsTrig", 160);
+    int8_t vObsS  = prefs.getChar("obsSide", 1);
+    float vObsOut = prefs.getFloat("obsOut", 220.0f);
+    float vObsPas = prefs.getFloat("obsPass", 260.0f);
     float vMapSc  = prefs.getFloat("mapSc", 0.85f);
     float vSensX  = prefs.getFloat("sensX", 170.0f);
     float vCoast  = prefs.getFloat("coast", 13.0f);
@@ -606,9 +660,14 @@ void loadConfigFromNVS() {
     USE_FREE_MAP          = prefs.getBool("freeMap", false);
     FREE_FINISH_MODE      = (vFStop <= 2) ? vFStop : 1;
     FREE_BASE_SPEED       = isfinite(vFreeV)  ? constrain(vFreeV,  350.0f, 1200.0f) : 780.0f;
+    OBS_MODE              = (vObsM <= 3) ? vObsM : 2;
+    OBS_TRIG_MM           = constrain(vObsTr, 60, 600);
+    OBS_SIDE              = (vObsS < 0) ? -1 : 1;
+    OBS_OUT_MM            = isfinite(vObsOut) ? constrain(vObsOut, 100.0f, 450.0f)  : 220.0f;
+    OBS_PASS_MM           = isfinite(vObsPas) ? constrain(vObsPas, 100.0f, 600.0f)  : 260.0f;
     USE_HONEYCOMB_ROUTE_A = prefs.getBool("routeA", true);
     MAP_SCALE             = isfinite(vMapSc)  ? constrain(vMapSc,  0.50f, 1.20f)    : 0.85f;
-    SENSOR_OFFSET_MM      = isfinite(vSensX)  ? constrain(vSensX,  40.0f, 300.0f)   : 170.0f;
+    SENSOR_OFFSET_MM      = isfinite(vSensX)  ? constrain(vSensX,  20.0f, 300.0f)   : 170.0f;
     CHAIN_COAST_MM        = isfinite(vCoast)  ? constrain(vCoast,  0.0f,  40.0f)    : 13.0f;
     A_BRAKE_MMSS          = isfinite(vABrake) ? constrain(vABrake, 500.0f, 15000.0f): 3800.0f;
     A_ACCEL_MMSS          = isfinite(vAAccel) ? constrain(vAAccel, 500.0f, 15000.0f): 3500.0f;
@@ -744,7 +803,196 @@ void resetWheelPI() {
   velIntegralR = 0.0f;
 }
 
-void stopRobot() {
+// ================= 11b. OLED SSD1306 & VL53L0X (NON-BLOCKING) =================
+const char* obsModeShort(uint8_t m) {
+  switch (m) {
+    case 0: return "OFF";
+    case 1: return "STOP";
+    case 2: return (OBS_SIDE > 0) ? "AVD-R" : "AVD-L";
+    case 3: return "PUSH";
+    default: return "OFF";
+  }
+}
+
+void initI2CPeripherals() {
+  Wire.begin(I2C_SDA, I2C_SCL);
+  Wire.setClock(400000);
+  Wire.setTimeOut(20);
+
+  if (ENABLE_OLED) {
+    oledOk = display.begin(SSD1306_SWITCHCAPVCC, OLED_ADDR);
+    if (!oledOk) oledOk = display.begin(SSD1306_SWITCHCAPVCC, 0x3D);
+    if (oledOk) {
+      display.setTextWrap(false);
+      display.clearDisplay();
+      display.display();
+      Serial.println("[I2C] OLED SSD1306 OK!");
+    } else {
+      Serial.println("[I2C] Khong thay OLED SSD1306 (0x3C/0x3D) -> bo qua.");
+    }
+  }
+
+  if (ENABLE_VL53L0X) {
+    tofOk = lox.begin(VL53L0X_I2C_ADDR, false, &Wire, Adafruit_VL53L0X::VL53L0X_SENSE_HIGH_SPEED);
+    if (tofOk) {
+      lox.startRangeContinuous(25);
+      Serial.println("[I2C] VL53L0X ToF OK (High-Speed Continuous 25ms)!");
+    } else {
+      Serial.println("[I2C] Khong thay VL53L0X (0x29) -> bo qua.");
+    }
+  }
+}
+
+// Đọc VL53L0X hoàn toàn không chặn (< 0.35ms khi có dữ liệu mới) -> an toàn trong loop 200Hz
+void pollVL53L0X() {
+  if (!ENABLE_VL53L0X || !tofOk) return;
+  unsigned long nowMs = millis();
+  if (nowMs - lastTofPollMs < 15UL) return;
+  lastTofPollMs = nowMs;
+
+  if (lox.isRangeComplete()) {
+    uint16_t raw = lox.readRangeResult();
+    if (raw >= 25 && raw <= 1800) {
+      tofDistMM = raw;
+      tofValid  = true;
+    } else {
+      tofDistMM = 2000;
+      tofValid  = false;
+    }
+    if (tofValid && tofDistMM <= (uint16_t)OBS_TRIG_MM) {
+      if (tofNearCnt < 10) tofNearCnt++;
+    } else {
+      tofNearCnt = 0;
+    }
+  }
+}
+
+void oledShowSplash() {
+  if (!oledOk) return;
+  display.clearDisplay();
+  display.drawRect(0, 0, 128, 64, SSD1306_WHITE);
+  display.fillRect(2, 2, 124, 14, SSD1306_WHITE);
+  display.setTextColor(SSD1306_BLACK);
+  display.setTextSize(1);
+  display.setCursor(16, 5);
+  display.print("HRC 2026 ROBOT");
+
+  display.setTextColor(SSD1306_WHITE);
+  display.setCursor(12, 22);
+  display.print("Firmware V1.2 ToF");
+  display.setCursor(12, 35);
+  display.printf("VL53L0X: %s", tofOk ? "OK (25ms)" : "NOT FOUND");
+  display.setCursor(12, 48);
+  display.printf("I2C SDA:%d SCL:%d", I2C_SDA, I2C_SCL);
+  display.display();
+}
+
+void oledShowBanner(const char* title, const char* line1, const char* line2) {
+  if (!oledOk) return;
+  display.clearDisplay();
+  display.fillRect(0, 0, 128, 15, SSD1306_WHITE);
+  display.setTextColor(SSD1306_BLACK);
+  display.setTextSize(1);
+  display.setCursor(6, 4);
+  display.print(title);
+
+  display.setTextColor(SSD1306_WHITE);
+  display.setTextSize(1);
+  display.setCursor(4, 24);
+  display.print(line1);
+  display.setCursor(4, 42);
+  display.print(line2);
+  display.display();
+}
+
+void oledShowRunning() {
+  if (!oledOk) return;
+  char l1[32], l2[32];
+  snprintf(l1, sizeof(l1), "%s | M%d:%s", USE_FREE_MAP ? "FREEMAP" : "HUST26",
+           currentMode + 1, profiles[currentMode].name);
+  snprintf(l2, sizeof(l2), "OBS:%s(%dmm) X:%.0f", obsModeShort(OBS_MODE), OBS_TRIG_MM, SENSOR_OFFSET_MM);
+  oledShowBanner("  >>> RUNNING <<<", l1, l2);
+}
+
+void oledDrawCalibProgress(int pct) {
+  if (!oledOk) return;
+  pct = constrain(pct, 0, 100);
+  display.clearDisplay();
+  display.fillRect(0, 0, 128, 14, SSD1306_WHITE);
+  display.setTextColor(SSD1306_BLACK);
+  display.setTextSize(1);
+  display.setCursor(14, 3);
+  display.print("CALIB 8 MAT IR");
+
+  display.setTextColor(SSD1306_WHITE);
+  display.setCursor(6, 22);
+  display.print("Quet qua lai line...");
+  display.drawRect(8, 36, 112, 12, SSD1306_WHITE);
+  int w = (108 * pct) / 100;
+  if (w > 0) display.fillRect(10, 38, w, 8, SSD1306_WHITE);
+  display.setCursor(52, 52);
+  display.printf("%3d%%", pct);
+  display.display();
+}
+
+void oledUpdateIdle(const SensorResult &sr) {
+  if (!oledOk) return;
+  display.clearDisplay();
+
+  // Thanh tiêu đề đảo màu (0..10)
+  display.fillRect(0, 0, 128, 11, SSD1306_WHITE);
+  display.setTextColor(SSD1306_BLACK);
+  display.setTextSize(1);
+  display.setCursor(2, 2);
+  display.print(USE_FREE_MAP ? "FREEMAP" : "HUST26");
+  display.setCursor(74, 2);
+  display.printf("M%d:%-5s", currentMode + 1, profiles[currentMode].name);
+
+  // Dòng 2: Khoảng cách VL53L0X + chế độ vật cản
+  display.setTextColor(SSD1306_WHITE);
+  display.setCursor(2, 13);
+  if (!tofOk) {
+    display.printf("ToF:ERR   [%s]", obsModeShort(OBS_MODE));
+  } else if (tofValid) {
+    display.printf("ToF:%4dmm [%s]", (int)tofDistMM, obsModeShort(OBS_MODE));
+  } else {
+    display.printf("ToF: ---  [%s]", obsModeShort(OBS_MODE));
+  }
+
+  // Dòng 3: Thông số chính & chiều dài cảm biến X
+  display.setCursor(2, 23);
+  if (USE_FREE_MAP) {
+    display.printf("V:%.0f FS:%u  X:%.0f", FREE_BASE_SPEED, FREE_FINISH_MODE, SENSOR_OFFSET_MM);
+  } else {
+    display.printf("Rt:%c Sc:%.2f X:%.0f", USE_HONEYCOMB_ROUTE_A ? 'A' : 'B', MAP_SCALE, SENSOR_OFFSET_MM);
+  }
+
+  // Dòng 4 (y=34..51): Biểu đồ cột trực tiếp 8 mắt IR + lỗi bám line
+  for (int i = 0; i < 8; i++) {
+    int x = 2 + i * 11;
+    display.drawRect(x, 34, 8, 17, SSD1306_WHITE);
+    int h = (int)(constrain(lastIrNorm[i], 0.0f, 1.0f) * 15.0f);
+    if (h > 0) display.fillRect(x + 1, 50 - h, 6, h, SSD1306_WHITE);
+  }
+  display.setCursor(92, 35);
+  if (invertedMode) display.print("INV!");
+  else if (sr.hasLine) display.printf("E%+.1f", sr.error);
+  else display.print("LOST");
+  display.setCursor(92, 44);
+  display.printf("A:%u", sr.activeCount);
+
+  // Dòng cuối: kết quả lượt chạy gần nhất hoặc hướng dẫn nút bấm
+  display.drawFastHLine(0, 53, 128, SSD1306_WHITE);
+  display.setCursor(2, 56);
+  if (lastRunDistMM > 100.0f) {
+    display.printf("%-6.6s %.1fm %.1fs", lastStopReason, lastRunDistMM * 0.001f, lastRunSec);
+  } else {
+    display.print("[S]Run/Cal [M]Mod/Map");
+  }
+  display.display();
+}
+
+void stopRobot(const char* reason = "STOP") {
   bool wasRunning     = isRunning;
   isRunning           = false;
   forcedDir           = 0;
@@ -753,6 +1001,10 @@ void stopRobot() {
   forcedChainExitS    = -1.0f;
   turnStage           = 0;
   turnBrakeT          = 0.0f;
+  obsStage            = 0;
+  obsStageT           = 0.0f;
+  obsPaused           = false;
+  obsClearSinceMs     = 0;
   reverseUntilMs      = 0;
   stallStartMs        = 0;
   finishBraking       = false;
@@ -766,11 +1018,21 @@ void stopRobot() {
   resetWheelPI();
   digitalWrite(LED_PIN, LOW);
   if (wasRunning && totalDistMM > 100.0f) {
+    lastRunDistMM = totalDistMM;
+    lastRunSec    = (millis() - runStartMs) * 0.001f;
+    strncpy(lastStopReason, reason, sizeof(lastStopReason) - 1);
+    lastStopReason[sizeof(lastStopReason) - 1] = '\0';
     appendRunTrace("END@%.0f(j%u,h%.0f,e%.1f)", totalDistMM, jncIdx, headingDeg, lastError);
     if (prefs.begin("hrc2026", false)) {
       prefs.putString("lastRun", runTrace);
       prefs.end();
     }
+    char l1[32], l2[32];
+    snprintf(l1, sizeof(l1), "s=%.0fmm | t=%.2fs", totalDistMM, lastRunSec);
+    snprintf(l2, sizeof(l2), "%s | M%d:%s", USE_FREE_MAP ? "FREEMAP" : "HUST26",
+             currentMode + 1, profiles[currentMode].name);
+    oledShowBanner(reason, l1, l2);
+    lastOledMs = millis() + 1800UL; // Giữ màn hình kết quả 1.8s trước khi quay lại dashboard
   }
 }
 
@@ -798,25 +1060,34 @@ void applyProfile(int idx, bool persistNVS = true) {
 }
 
 void calibrateSensors() {
-  stopRobot();
+  stopRobot("CALIB");
   debugSensorMode  = false;
   debugEncoderMode = false;
   Serial.println(">>> CALIB 8 MAT IR (Dat xe sat san, quet qua lai line den & nen trang trong 3s)...");
   for (int i = 0; i < 8; i++) { sensorMin[i] = 4095; sensorMax[i] = 0; }
   unsigned long t0 = millis();
+  unsigned long lastBarMs = 0;
+  oledDrawCalibProgress(0);
   while (millis() - t0 < 3000) {
+    unsigned long el = millis() - t0;
     digitalWrite(LED_PIN, (millis() / 100) % 2);
     for (int i = 0; i < 8; i++) {
       int v = (analogRead(LINE_PINS[i]) + analogRead(LINE_PINS[i])) >> 1;
       if (v < sensorMin[i]) sensorMin[i] = v;
       if (v > sensorMax[i]) sensorMax[i] = v;
     }
+    if (millis() - lastBarMs >= 150) {
+      lastBarMs = millis();
+      oledDrawCalibProgress((int)((el * 100UL) / 3000UL));
+    }
     delay(2);
   }
   digitalWrite(LED_PIN, LOW);
+  int minSpan = 4095;
   Serial.print(">>> IR Contrast (Max-Min): ");
   for (int i = 0; i < 8; i++) {
     int span = sensorMax[i] - sensorMin[i];
+    if (span < minSpan) minSpan = span;
     Serial.printf("[%d:%d] ", i, span);
     if (span < 150) {
       Serial.print("(!YEU) ");
@@ -827,6 +1098,10 @@ void calibrateSensors() {
   Serial.println();
   updateInvSensorRange();
   saveConfigToNVS();
+  char l1[32];
+  snprintf(l1, sizeof(l1), "Min contrast: %d", minSpan);
+  oledShowBanner("CALIB DONE!", l1, "Saved to NVS");
+  lastOledMs = millis() + 1200UL;
   blinkLedBlocking(3, 100);
 }
 
@@ -841,6 +1116,11 @@ void resetConfigToDefault() {
   USE_FREE_MAP          = false;
   FREE_FINISH_MODE      = 1;
   FREE_BASE_SPEED       = 780.0f;
+  OBS_MODE              = 2;
+  OBS_TRIG_MM           = 160;
+  OBS_SIDE              = 1;
+  OBS_OUT_MM            = 220.0f;
+  OBS_PASS_MM           = 260.0f;
   USE_HONEYCOMB_ROUTE_A = true;
   MAP_SCALE             = 0.85f;
   SENSOR_OFFSET_MM      = 170.0f;
@@ -912,6 +1192,7 @@ SensorResult readLineSensors(ZoneType zType, float dsAbsMM) {
   float s[8], sClean[8];
   for (int i = 0; i < 8; i++) {
     s[i] = invertedMode ? (1.0f - dark[i]) : dark[i];
+    lastIrNorm[i] = s[i];
     if (s[i] < 0.25f) s[i] = 0.0f;
   }
   if (invertedMode && (s[1] + s[2] + s[3] + s[4] + s[5] + s[6]) > 0.35f) {
@@ -1023,7 +1304,7 @@ void startRun() {
   jncIdx = 0;
   forcedDir = 0;
   forcedDeg = 0.0f;
-  forcedAdvMM = max(75.0f, SENSOR_OFFSET_MM - 15.0f);
+  forcedAdvMM = max(35.0f, SENSOR_OFFSET_MM - 15.0f);
   forcedPureEnc = false;
   forcedUseAbs  = false;
   hasAbsRef     = false;
@@ -1062,6 +1343,14 @@ void startRun() {
   freeLostCnt   = 0;
   freeAllDarkMM = 0.0f;
   kappaLive     = 0.0f;
+  obsStage      = 0;
+  obsStageT     = 0.0f;
+  obsBaseHead   = 0.0f;
+  obsStartMM    = 0.0f;
+  obsPaused     = false;
+  obsClearSinceMs    = 0;
+  obsCooldownUntilMs = 0;
+  tofNearCnt         = 0;
   stallStartMs = 0;
   reverseUntilMs = 0;
   stallRetries = 0;
@@ -1070,22 +1359,27 @@ void startRun() {
   debugEncoderMode = false;
 
   computeBackwardBrakeProfile();
+  oledShowRunning();   // Vẽ 1 lần duy nhất trước khi chạy -> 0ms trễ I2C trong vòng PID 200Hz!
   runStartMs = millis();
   lastLoopUs = micros();
   isRunning  = true;
   digitalWrite(LED_PIN, HIGH);
-  Serial.printf(">>> START RUN! Map=%s Mode=%s Route=%c MapScale=%.2f FreeV=%.0f FStop=%u Enc=%d\n",
+  Serial.printf(">>> START RUN! Map=%s Mode=%s Route=%c MapScale=%.2f FreeV=%.0f FStop=%u Obs=%s(%dmm) SensX=%.0f Enc=%d\n",
                 USE_FREE_MAP ? "FREE_MAP" : "HUST2026", profiles[currentMode].name,
-                USE_HONEYCOMB_ROUTE_A ? 'A' : 'B', MAP_SCALE, FREE_BASE_SPEED, FREE_FINISH_MODE, ENABLE_ENCODERS);
+                USE_HONEYCOMB_ROUTE_A ? 'A' : 'B', MAP_SCALE, FREE_BASE_SPEED, FREE_FINISH_MODE,
+                obsModeShort(OBS_MODE), OBS_TRIG_MM, SENSOR_OFFSET_MM, ENABLE_ENCODERS);
 }
 
 // ================= 14. SERIAL CLI NON-BLOCKING =================
 void printStatus() {
-  Serial.println("=== STATUS (V1.1) ===");
+  Serial.println("=== STATUS (V1.2 OLED+VL53L0X) ===");
   Serial.printf("Map=%s (freemap=%d) | FStop=%u | FreeV=%.0f mm/s | Mode=%d (%s) | Running=%d | Enc=%d\n",
                 USE_FREE_MAP ? "FREE_MAP" : "HUST2026", USE_FREE_MAP ? 1 : 0,
                 FREE_FINISH_MODE, FREE_BASE_SPEED,
                 currentMode + 1, profiles[currentMode].name, isRunning, ENABLE_ENCODERS);
+  Serial.printf("OLED=%s | VL53L0X=%s (dist=%umm) | ObsMode=%u (%s) Trig=%dmm Side=%+d Out=%.0f Pass=%.0f\n",
+                oledOk ? "OK" : "ERR", tofOk ? "OK" : "ERR", (unsigned)tofDistMM,
+                OBS_MODE, obsModeShort(OBS_MODE), OBS_TRIG_MM, (int)OBS_SIDE, OBS_OUT_MM, OBS_PASS_MM);
   Serial.printf("Route=%c | MapScale=%.2f | Scale=%.2f MaxPWM=%d MinDyn=%d | Kp=%.2f Kd=%.2f Kff=%.2f\n",
                 USE_HONEYCOMB_ROUTE_A ? 'A' : 'B', MAP_SCALE,
                 speedScale, maxSpeed, minDynBase, kp, kd, kff);
@@ -1110,7 +1404,7 @@ void executeCLICommand(const char* rawCmd) {
   cmd[len] = '\0';
 
   if (strcmp(cmd, "stop") == 0 || strcmp(cmd, "x") == 0 || strcmp(cmd, "X") == 0) {
-    stopRobot();
+    stopRobot("SERIAL");
     Serial.println(">>> STOPPED BY SERIAL");
     return;
   }
@@ -1145,6 +1439,34 @@ void executeCLICommand(const char* rawCmd) {
     float v = (float)atof(cmd + 3);
     FREE_BASE_SPEED = constrain(v, 350.0f, 1200.0f);
     Serial.printf("fv=%.0f mm/s (go 'save' de luu)\n", FREE_BASE_SPEED);
+  }
+  else if (strncmp(cmd, "obs=", 4) == 0) {
+    int v = atoi(cmd + 4);
+    OBS_MODE = (uint8_t)constrain(v, 0, 3);
+    saveConfigToNVS();
+    Serial.printf(">>> OBS_MODE=%u (%s) | 0:Tat | 1:Dung cho | 2:Ne vong | 3:Chi tong Shortcut\n",
+                  OBS_MODE, obsModeShort(OBS_MODE));
+  }
+  else if (strncmp(cmd, "obsd=", 5) == 0) {
+    OBS_TRIG_MM = constrain(atoi(cmd + 5), 60, 600);
+    Serial.printf("obsd=%d mm (go 'save' de luu)\n", OBS_TRIG_MM);
+  }
+  else if (strncmp(cmd, "obsside=", 8) == 0) {
+    OBS_SIDE = (atoi(cmd + 8) < 0) ? -1 : 1;
+    saveConfigToNVS();
+    Serial.printf(">>> OBS_SIDE=%+d (%s)\n", (int)OBS_SIDE, (OBS_SIDE > 0) ? "PHAI" : "TRAI");
+  }
+  else if (strncmp(cmd, "obsout=", 7) == 0) {
+    OBS_OUT_MM = constrain((float)atof(cmd + 7), 100.0f, 450.0f);
+    Serial.printf("obsout=%.0f mm (go 'save' de luu)\n", OBS_OUT_MM);
+  }
+  else if (strncmp(cmd, "obspass=", 8) == 0) {
+    OBS_PASS_MM = constrain((float)atof(cmd + 8), 100.0f, 600.0f);
+    Serial.printf("obspass=%.0f mm (go 'save' de luu)\n", OBS_PASS_MM);
+  }
+  else if (strcmp(cmd, "tof") == 0) {
+    Serial.printf("VL53L0X ok=%d valid=%d dist=%u mm (trig=%dmm mode=%s)\n",
+                  tofOk ? 1 : 0, tofValid ? 1 : 0, (unsigned)tofDistMM, OBS_TRIG_MM, obsModeShort(OBS_MODE));
   }
   else if (strcmp(cmd, "route=A") == 0 || strcmp(cmd, "route=a") == 0) {
     USE_HONEYCOMB_ROUTE_A = true;
@@ -1211,7 +1533,7 @@ void executeCLICommand(const char* rawCmd) {
   }
   else if (strncmp(cmd, "sensx=", 6) == 0) {
     float v = (float)atof(cmd + 6);
-    SENSOR_OFFSET_MM = constrain(v, 40.0f, 300.0f);
+    SENSOR_OFFSET_MM = constrain(v, 20.0f, 300.0f);
     Serial.printf("sensx=%.1f mm (go 'save' de luu)\n", SENSOR_OFFSET_MM);
   }
   else if (strncmp(cmd, "scale=", 6) == 0) {
@@ -1231,8 +1553,9 @@ void executeCLICommand(const char* rawCmd) {
     Serial.printf("sstop=%.0f mm (go 'save' de luu)\n", S_STOP_FINISH_MM);
   }
   else {
-    Serial.println("CLI: go | stop | calib | dump | status | save | resetnvs | enc | ir | mode1..3 | route=A/B");
-    Serial.println("     freemap=1/0 | fstop=0/1/2 | fv= | kp= kd= kff= | ffsign=1/-1 | maxv= | boost= | exp= | piv= | sensx= | scale= | coast= | sstop=");
+    Serial.println("CLI: go | stop | calib | dump | status | save | resetnvs | enc | ir | tof | mode1..3 | route=A/B");
+    Serial.println("     freemap=1/0 | fstop=0/1/2 | fv= | obs=0..3 | obsd= | obsside=1/-1 | obsout= | obspass=");
+    Serial.println("     kp= kd= kff= | ffsign=1/-1 | maxv= | boost= | exp= | piv= | sensx= | scale= | coast= | sstop=");
   }
 }
 
@@ -1260,7 +1583,7 @@ void handleButtons() {
       if (digitalRead(BTN_START_CALIB) == LOW) {
         if (++btnStopConfirmCnt >= 3) {
           unsigned long elapsedMs = millis() - runStartMs;
-          stopRobot();
+          stopRobot("E-STOP");
           Serial.printf(">>> EMERGENCY STOP (s=%.1f mm | t=%.2f s)\n",
                         totalDistMM, elapsedMs * 0.001f);
           while (digitalRead(BTN_START_CALIB) == LOW) delay(10);
@@ -1304,6 +1627,8 @@ void handleButtons() {
           USE_FREE_MAP = !USE_FREE_MAP;
           saveConfigToNVS();
           Serial.printf(">>> MAP MODE TOGGLED: %s\n", USE_FREE_MAP ? "FREE_MAP (Map bat ky)" : "HUST 2026");
+          oledShowBanner("MAP MODE CHANGED", USE_FREE_MAP ? "-> FREE_MAP" : "-> HUST 2026", "Saved to NVS");
+          lastOledMs = millis() + 900UL;
           blinkLedBlocking(USE_FREE_MAP ? 5 : 2, 80);
           while (digitalRead(BTN_MODE) == LOW) delay(10);
           break;
@@ -1326,12 +1651,11 @@ void setup() {
 
   pinMode(AIN1, OUTPUT); pinMode(AIN2, OUTPUT);
   pinMode(BIN1, OUTPUT); pinMode(BIN2, OUTPUT);
-  pinMode(STBY, OUTPUT); digitalWrite(STBY, HIGH);
+  // GPIO23 (SDA) & GPIO15 (SCL) dùng cho I2C OLED + VL53L0X (chân STBY của TB6612FNG nối cứng lên 3.3V)
   pinMode(LED_PIN, OUTPUT);
   digitalWrite(LED_PIN, LOW);
   pinMode(BTN_START_CALIB, INPUT_PULLUP);
   pinMode(BTN_MODE, INPUT_PULLUP);
-  if (ENABLE_E18_SENSOR) pinMode(E18_PIN, INPUT_PULLUP);
 
   ledcAttach(PWMA, PWM_FREQ, PWM_RES);
   ledcAttach(PWMB, PWM_FREQ, PWM_RES);
@@ -1348,8 +1672,11 @@ void setup() {
     attachInterrupt(digitalPinToInterrupt(ENC_R_B), isrEncR, CHANGE);
   }
 
-  Serial.println("\n=== HRC 2026 + FREE_MAP ESP32 READY V1.1 (5kHz PWM, NVS) ===");
+  Serial.println("\n=== HRC 2026 + FREE_MAP + OLED/VL53L0X READY V1.2 (5kHz PWM, NVS) ===");
   loadConfigFromNVS();
+  initI2CPeripherals();
+  oledShowSplash();
+  delay(850);
   applyProfile(currentMode, false);
 }
 
@@ -1358,13 +1685,19 @@ void loop() {
   handleButtons();
 
   if (!isRunning) {
+    pollVL53L0X();
+    if (oledOk && ((long)(millis() - lastOledMs) >= 120L)) {
+      lastOledMs = millis();
+      SensorResult idleSr = readLineSensors(Z_LINE, 0.0f);
+      oledUpdateIdle(idleSr);
+    }
     if ((debugSensorMode || debugEncoderMode) && (millis() - lastDebugMs >= 200)) {
       lastDebugMs = millis();
       if (debugSensorMode) {
         SensorResult dbg = readLineSensors(Z_LINE, 0.0f);
         Serial.printf("IR(%luus): ", (unsigned long)dbg.readUs);
         for (int i = 0; i < 8; i++) Serial.printf("%4d ", analogRead(LINE_PINS[i]));
-        Serial.printf("| err=%+.2f act=%u\n", dbg.error, dbg.activeCount);
+        Serial.printf("| err=%+.2f act=%u tof=%umm\n", dbg.error, dbg.activeCount, (unsigned)tofDistMM);
       } else if (debugEncoderMode) {
         int32_t curL, curR;
         readEncoders(curL, curR);
@@ -1392,7 +1725,9 @@ void loop() {
 
   float dsMM = 0.5f * (dsL + dsR);
   float dThetaDeg = ((dsR - dsL) / WHEEL_TRACK_MM) * RAD_TO_DEG_F;
-  if (turnStage != 2 && turnStage != 25) {   // không cộng quãng đường khi xoay tại chỗ
+  bool inPivot = (turnStage == 2 || turnStage == 25 ||
+                  obsStage == 2 || obsStage == 4 || obsStage == 6 || obsStage == 8);
+  if (!inPivot) {   // không cộng quãng đường khi xoay tại chỗ
     totalDistMM = max(0.0f, totalDistMM + dsMM);
   }
   headingDeg += dThetaDeg;
@@ -1404,12 +1739,15 @@ void loop() {
   float vCenter = 0.5f * (velL_filt + velR_filt);
   postTurnT = min(1.0f, postTurnT + dt);
 
+  // Đọc VL53L0X không chặn (chu kỳ 15ms, chỉ đọc I2C khi thanh ghi báo xong)
+  pollVL53L0X();
+
   // Ước lượng độ cong tức thời (rad/m, dương = cua TRÁI) cho FREE_MAP
-  if (USE_FREE_MAP && ENABLE_ENCODERS && turnStage == 0 && !finishBraking && !wasLostLine &&
+  if (USE_FREE_MAP && ENABLE_ENCODERS && turnStage == 0 && obsStage == 0 && !obsPaused && !finishBraking && !wasLostLine &&
       fabsf(dsMM) > 0.35f && fabsf(vCenter) > 120.0f) {
     float kInst = (dThetaDeg / RAD_TO_DEG_F) / (dsMM * 0.001f);
     kappaLive = 0.88f * kappaLive + 0.12f * constrain(kInst, -12.5f, 12.5f);
-  } else if (USE_FREE_MAP && turnStage != 0) {
+  } else if (USE_FREE_MAP && (turnStage != 0 || obsStage != 0)) {
     kappaLive = 0.0f;
   }
 
@@ -1450,7 +1788,9 @@ void loop() {
       }
     }
     if (missedRecovery) vRefMMS = min(vRefMMS, 780.0f);
-    if (ENABLE_E18_SENSOR && zType == Z_SHORTCUT && forcedDir == 0 && digitalRead(E18_PIN) == LOW) {
+    // HUST 2026: Trong Lối tắt có thưởng (Z_SHORTCUT), VL53L0X thấy hộp thưởng < 280mm -> tăng tốc đẩy hộp!
+    if (ENABLE_VL53L0X && tofOk && OBS_MODE >= 2 && zType == Z_SHORTCUT &&
+        forcedDir == 0 && tofValid && tofDistMM < 280) {
       vRefMMS = max(vRefMMS, 1250.0f * speedScale);
     }
   }
@@ -1459,6 +1799,192 @@ void loop() {
   vCmdPrev = vRefMMS;
 
   SensorResult sr = readLineSensors(zType, fabsf(dsMM));
+
+  // 2b. XỬ LÝ VẬT CẢN TRÊN LINE BẰNG VL53L0X (OBS_MODE=1: Dừng chờ | OBS_MODE=2: Né vòng quay lại line)
+  bool inHustShortcut = (!USE_FREE_MAP && zType == Z_SHORTCUT);
+  if (ENABLE_VL53L0X && tofOk && !inHustShortcut && turnStage == 0 && !finishBraking && obsStage == 0 && !obsPaused) {
+    if ((OBS_MODE == 1 || OBS_MODE == 2) && totalDistMM > 300.0f &&
+        millis() >= obsCooldownUntilMs && tofNearCnt >= 3) {
+      if (OBS_MODE == 1) {
+        obsPaused = true;
+        obsClearSinceMs = 0;
+        setMotorRaw(0, 0);
+        resetWheelPI();
+        vCmdPrev = 0.0f;
+        char l1[32];
+        snprintf(l1, sizeof(l1), "Dist: %u mm (<%d)", (unsigned)tofDistMM, OBS_TRIG_MM);
+        oledShowBanner("OBSTACLE STOP!", l1, "Waiting to clear...");
+        lastOledMs = millis();
+        Serial.printf(">>> OBSTACLE STOP! d=%u mm @ s=%.0f mm\n", (unsigned)tofDistMM, totalDistMM);
+      } else if (OBS_MODE == 2 && ENABLE_ENCODERS) {
+        obsStage      = 1;
+        obsStageT     = 0.0f;
+        obsBaseHead   = headingDeg;
+        obsStartMM    = totalDistMM;
+        freePendDir   = 0;
+        freeLostCnt   = 0;
+        appendRunTrace("OBS%c@%.0f(d%u) ", (OBS_SIDE > 0 ? 'R' : 'L'), totalDistMM, (unsigned)tofDistMM);
+        Serial.printf(">>> OBSTACLE %u mm @ s=%.0f mm -> AVOID %s!\n",
+                      (unsigned)tofDistMM, totalDistMM, (OBS_SIDE > 0 ? "RIGHT" : "LEFT"));
+      }
+    }
+  }
+
+  // Chế độ 1: Đang dừng chờ trước vật cản
+  if (obsPaused) {
+    setMotorRaw(0, 0);
+    resetWheelPI();
+    vCmdPrev = 0.0f;
+    if (oledOk && (millis() - lastOledMs >= 180UL)) {
+      lastOledMs = millis();
+      char l1[32];
+      if (tofValid) snprintf(l1, sizeof(l1), "Dist: %u mm (<%d)", (unsigned)tofDistMM, OBS_TRIG_MM);
+      else          snprintf(l1, sizeof(l1), "Dist: CLEAR");
+      oledShowBanner("OBSTACLE STOP!", l1, "Waiting to clear...");
+    }
+    if (!tofValid || tofDistMM > (uint16_t)(OBS_TRIG_MM + 55)) {
+      if (obsClearSinceMs == 0) obsClearSinceMs = millis();
+      else if (millis() - obsClearSinceMs >= 300UL) {
+        obsPaused = false;
+        obsClearSinceMs = 0;
+        tofNearCnt = 0;
+        obsCooldownUntilMs = millis() + 600UL;
+        oledShowRunning();
+        Serial.println(">>> OBSTACLE CLEARED -> RESUME!");
+      }
+    } else {
+      obsClearSinceMs = 0;
+    }
+    maybePushLog(millis() - runStartMs, totalDistMM, sr, 0.0f, velL_filt, velR_filt,
+                 headingDeg, 0, 0, (uint8_t)zType, jncIdx, invertedMode, 9, finishBraking);
+    return;
+  }
+
+  // Chế độ 2: State Machine né vòng qua vật cản bằng encoder (1:phanh -> 2:xoay 55° -> 3:ra -> 4:song song -> 5:vượt -> 6:xoay 45° vào -> 7:tìm line -> 8:chỉnh thẳng)
+  if (obsStage != 0) {
+    obsStageT += dt;
+    int cmdL = 0, cmdR = 0;
+    if (obsStage == 1) {
+      // Phanh dừng gọn trước vật cản
+      cmdL = 0; cmdR = 0;
+      if ((obsStageT >= 0.05f && fabsf(vCenter) < 45.0f) || obsStageT >= 0.14f) {
+        char l1[32], l2[32];
+        snprintf(l1, sizeof(l1), "Dist: %u mm", (unsigned)tofDistMM);
+        snprintf(l2, sizeof(l2), "Bypass -> %s", (OBS_SIDE > 0) ? "RIGHT" : "LEFT");
+        oledShowBanner("AVOID OBSTACLE!", l1, l2); // Xe đang đứng yên -> vẽ OLED 1 lần không trễ PID
+        obsStage  = 2;
+        obsStageT = 0.0f;
+      }
+    } else if (obsStage == 2) {
+      // Xoay 55° tách khỏi line về phía OBS_SIDE
+      float tgt = obsBaseHead - (float)OBS_SIDE * 55.0f;
+      float rem = (float)OBS_SIDE * (headingDeg - tgt);
+      if (rem <= 4.0f || obsStageT > 1.4f) {
+        obsStage   = 3;
+        obsStageT  = 0.0f;
+        obsStartMM = totalDistMM;
+      } else {
+        int pv = constrain(PWM_PIVOT_MIN + (int)(0.9f * rem), PWM_PIVOT_MIN, 130);
+        cmdL =  OBS_SIDE * pv;
+        cmdR = -OBS_SIDE * pv;
+      }
+    } else if (obsStage == 3) {
+      // Chạy chéo ra ngoài OBS_OUT_MM
+      float tgt = obsBaseHead - (float)OBS_SIDE * 55.0f;
+      if ((totalDistMM - obsStartMM) >= OBS_OUT_MM || obsStageT > 2.2f) {
+        obsStage  = 4;
+        obsStageT = 0.0f;
+      } else {
+        int hold = (int)(HEAD_HOLD_KP * (headingDeg - tgt));
+        cmdL = constrain(105 + hold, -maxSpeed, maxSpeed);
+        cmdR = constrain(105 - hold, -maxSpeed, maxSpeed);
+      }
+    } else if (obsStage == 4) {
+      // Xoay về hướng song song line (obsBaseHead)
+      float rem = (float)(-OBS_SIDE) * (headingDeg - obsBaseHead);
+      if (rem <= 4.0f || obsStageT > 1.4f) {
+        obsStage   = 5;
+        obsStageT  = 0.0f;
+        obsStartMM = totalDistMM;
+      } else {
+        int pv = constrain(PWM_PIVOT_MIN + (int)(0.9f * rem), PWM_PIVOT_MIN, 130);
+        cmdL = -OBS_SIDE * pv;
+        cmdR =  OBS_SIDE * pv;
+      }
+    } else if (obsStage == 5) {
+      // Chạy song song vượt qua chiều dài vật cản OBS_PASS_MM
+      if ((totalDistMM - obsStartMM) >= OBS_PASS_MM || obsStageT > 2.6f) {
+        obsStage  = 6;
+        obsStageT = 0.0f;
+      } else {
+        int hold = (int)(HEAD_HOLD_KP * (headingDeg - obsBaseHead));
+        cmdL = constrain(110 + hold, -maxSpeed, maxSpeed);
+        cmdR = constrain(110 - hold, -maxSpeed, maxSpeed);
+      }
+    } else if (obsStage == 6) {
+      // Xoay 45° hướng mũi xe quay trở lại cắt vào line
+      float tgt = obsBaseHead + (float)OBS_SIDE * 45.0f;
+      float rem = (float)(-OBS_SIDE) * (headingDeg - tgt);
+      if (rem <= 4.0f || obsStageT > 1.4f) {
+        obsStage   = 7;
+        obsStageT  = 0.0f;
+        obsStartMM = totalDistMM;
+      } else {
+        int pv = constrain(PWM_PIVOT_MIN + (int)(0.9f * rem), PWM_PIVOT_MIN, 130);
+        cmdL = -OBS_SIDE * pv;
+        cmdR =  OBS_SIDE * pv;
+      }
+    } else if (obsStage == 7) {
+      // Tiến chậm tìm lại line
+      float tgt = obsBaseHead + (float)OBS_SIDE * 45.0f;
+      float adv = totalDistMM - obsStartMM;
+      if ((adv >= 45.0f && sr.hasLine && sr.activeCount >= 1) ||
+          adv >= (OBS_OUT_MM + 240.0f) || obsStageT > 2.6f) {
+        obsStage  = 8;
+        obsStageT = 0.0f;
+      } else {
+        int hold = (int)(HEAD_HOLD_KP * (headingDeg - tgt));
+        cmdL = constrain(95 + hold, -maxSpeed, maxSpeed);
+        cmdR = constrain(95 - hold, -maxSpeed, maxSpeed);
+      }
+    } else if (obsStage == 8) {
+      // Chỉnh thẳng trục xe về obsBaseHead để bám line mượt
+      float rem = (float)OBS_SIDE * (headingDeg - obsBaseHead);
+      bool aligned = (rem <= 5.0f) || (rem <= 26.0f && sr.hasLine && sr.activeCount <= 3 && fabsf(sr.error) < 1.3f);
+      if (aligned || obsStageT > 1.4f) {
+        obsStage           = 0;
+        obsStageT          = 0.0f;
+        turnBrakeT         = 0.045f;
+        postTurnT          = 0.0f;
+        lastError          = sr.hasLine ? sr.error : 0.0f;
+        dFiltered          = 0.0f;
+        wasLostLine        = true;
+        lostInit           = false;
+        lostSearchStartMs  = 0;
+        lostStartMM        = totalDistMM;
+        lostStartMs        = millis();
+        vCmdPrev           = 0.0f;
+        tofNearCnt         = 0;
+        obsCooldownUntilMs = millis() + 1500UL;
+        resetWheelPI();
+        setMotorRaw(0, 0);
+        appendRunTrace("OBSDONE@%.0f ", totalDistMM);
+        Serial.printf(">>> OBSTACLE AVOIDED! Back on line @ %.0f mm\n", totalDistMM);
+        maybePushLog(millis() - runStartMs, totalDistMM, sr, 0.0f, velL_filt, velR_filt,
+                     headingDeg, 0, 0, (uint8_t)zType, jncIdx, invertedMode, 8, finishBraking);
+        return;
+      } else {
+        int pv = constrain(PWM_PIVOT_MIN + (int)(0.8f * max(0.0f, rem)), PWM_PIVOT_MIN, 120);
+        cmdL =  OBS_SIDE * pv;
+        cmdR = -OBS_SIDE * pv;
+      }
+    }
+    setMotorRaw(cmdL, cmdR);
+    lastPwmL = cmdL; lastPwmR = cmdR;
+    maybePushLog(millis() - runStartMs, totalDistMM, sr, vRefMMS, velL_filt, velR_filt,
+                 headingDeg, cmdL, cmdR, (uint8_t)zType, jncIdx, invertedMode, obsStage, finishBraking);
+    return;
+  }
 
   // 3. Phục hồi khi bị kẹt tông Vật cản thưởng (chỉ trong sa bàn HUST 2026)
   if (reverseUntilMs > 0) {
@@ -1483,7 +2009,7 @@ void loop() {
           resetWheelPI();
           return;
         } else {
-          stopRobot();
+          stopRobot("STALL");
           Serial.println(">>> STALL OBSTACLE! STOPPED SAFELY.");
           return;
         }
@@ -1503,7 +2029,7 @@ void loop() {
       if (freeAllDarkMM >= 65.0f) {
         maybePushLog(millis() - runStartMs, totalDistMM, sr, 0.0f, velL_filt, velR_filt,
                      headingDeg, 0, 0, (uint8_t)zType, jncIdx, invertedMode, turnStage, true);
-        stopRobot();
+        stopRobot("FINISH!");
         Serial.printf(">>> FREE_MAP FINISH (SOLID BAR)! s=%.1f mm | t=%.2f s\n",
                       totalDistMM, (millis() - runStartMs) * 0.001f);
         return;
@@ -1533,7 +2059,7 @@ void loop() {
       if (sRem <= 8.0f) {
         maybePushLog(millis() - runStartMs, totalDistMM, sr, 0.0f, velL_filt, velR_filt,
                      headingDeg, 0, 0, (uint8_t)zType, jncIdx, invertedMode, turnStage, finishBraking);
-        stopRobot();
+        stopRobot("FINISH!");
         Serial.printf(">>> FINISH STOP! s=%.1f mm | t=%.2f s\n",
                       totalDistMM, (millis() - runStartMs) * 0.001f);
         return;
@@ -1574,7 +2100,7 @@ void loop() {
         if (freeLostCnt >= 2) {
           // XÁC NHẬN GÓC VUÔNG 90° (chữ L): thấy nhánh 4+ mắt rồi lập tức hết line!
           float alreadyAdv = max(0.0f, totalDistMM - freePendMM);
-          float remAdv     = max(35.0f, SENSOR_OFFSET_MM - 20.0f - alreadyAdv - CHAIN_COAST_MM);
+          float remAdv     = max(20.0f, SENSOR_OFFSET_MM - 20.0f - alreadyAdv - CHAIN_COAST_MM);
           forcedDir        = freePendDir;
           forcedDeg        = 88.0f;
           forcedAdvMM      = remAdv;
@@ -1770,10 +2296,10 @@ void loop() {
                 forcedTargetHead = absRefHead + ev.absDeg;
                 advHoldHead      = headingDeg;
                 forcedChainExitS = -1.0f;
-                // Quy đổi quãng tiến trục bánh tới tâm nút giao theo SENSOR_OFFSET_MM
+                // Quy đổi quãng tiến trục bánh tới tâm nút giao theo SENSOR_OFFSET_MM (hỗ trợ cả xe đã rút ngắn cảm biến)
                 // Riêng idxHIn kích bằng !hasLine (2 mẫu) đã vượt tâm góc ~35mm nên tiến ngắn hơn 35mm -> thoát H thẳng tắp về đích!
-                if (curIdx == idxHIn) forcedAdvMM = max(65.0f, SENSOR_OFFSET_MM - 55.0f);
-                else                  forcedAdvMM = max(75.0f, SENSOR_OFFSET_MM - 20.0f);
+                if (curIdx == idxHIn) forcedAdvMM = max(25.0f, SENSOR_OFFSET_MM - 55.0f);
+                else                  forcedAdvMM = max(35.0f, SENSOR_OFFSET_MM - 20.0f);
                 turnStage     = 1;
                 turnStageT    = 0.0f;
                 turnStartMM   = totalDistMM;
@@ -2070,7 +2596,7 @@ void loop() {
         pwmL = 0; pwmR = 0;
         maybePushLog(millis() - runStartMs, totalDistMM, sr, vRefMMS, velL_filt, velR_filt,
                      headingDeg, 0, 0, (uint8_t)zType, jncIdx, invertedMode, turnStage, finishBraking);
-        stopRobot();
+        stopRobot("LOST!");
         Serial.println(">>> LOST LINE! STOPPED.");
         return;
       }
