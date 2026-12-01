@@ -55,7 +55,7 @@ float FREE_BASE_SPEED      = 780.0f; // Tốc độ chuẩn FREE_MAP (mm/s, nhâ
 bool    ENABLE_OLED        = true;
 bool    ENABLE_VL53L0X     = true;
 uint8_t OBS_MODE           = 2;      // 0: Tắt | 1: Dừng chờ | 2: Né vòng quay lại line (HUST Shortcut tự tông hộp) | 3: Chỉ tông hộp Shortcut
-int     OBS_TRIG_MM        = 160;    // Khoảng cách phát hiện vật cản (mm, lệnh obsd=)
+int     OBS_TRIG_MM        = 200;    // Khoảng cách phát hiện vật cản (mm, lệnh obsd=)
 int8_t  OBS_SIDE           = 1;      // +1: né sang PHẢI | -1: né sang TRÁI (lệnh obsside=1/-1)
 float   OBS_OUT_MM         = 220.0f; // Quãng đi chéo tách khỏi line khi né (mm, lệnh obsout=)
 float   OBS_PASS_MM        = 260.0f; // Quãng đi song song vượt chiều dài vật cản (mm, lệnh obspass=)
@@ -642,7 +642,7 @@ void loadConfigFromNVS() {
     uint8_t vFStop = prefs.getUChar("fStop", 1);
     float vFreeV  = prefs.getFloat("freeV", 780.0f);
     uint8_t vObsM = prefs.getUChar("obsMode", 2);
-    int   vObsTr  = prefs.getInt("obsTrig", 160);
+    int   vObsTr  = prefs.getInt("obsTrig", 200);
     int8_t vObsS  = prefs.getChar("obsSide", 1);
     float vObsOut = prefs.getFloat("obsOut", 220.0f);
     float vObsPas = prefs.getFloat("obsPass", 260.0f);
@@ -840,8 +840,8 @@ void initI2CPeripherals() {
   if (ENABLE_VL53L0X) {
     tofOk = lox.begin(VL53L0X_I2C_ADDR, false, &Wire, Adafruit_VL53L0X::VL53L0X_SENSE_HIGH_SPEED);
     if (tofOk) {
-      lox.startRangeContinuous(25);
-      Serial.println("[I2C] VL53L0X ToF OK (High-Speed Continuous 25ms)!");
+      lox.startRangeContinuous(20);
+      Serial.println("[I2C] VL53L0X ToF OK (High-Speed Continuous 20ms)!");
     } else {
       Serial.println("[I2C] Khong thay VL53L0X (0x29) -> bo qua.");
     }
@@ -852,7 +852,7 @@ void initI2CPeripherals() {
 void pollVL53L0X() {
   if (!ENABLE_VL53L0X || !tofOk) return;
   unsigned long nowMs = millis();
-  if (nowMs - lastTofPollMs < 15UL) return;
+  if (nowMs - lastTofPollMs < 10UL) return;
   lastTofPollMs = nowMs;
 
   if (lox.isRangeComplete()) {
@@ -1124,7 +1124,7 @@ void resetConfigToDefault() {
   FREE_FINISH_MODE      = 1;
   FREE_BASE_SPEED       = 780.0f;
   OBS_MODE              = 2;
-  OBS_TRIG_MM           = 160;
+  OBS_TRIG_MM           = 200;
   OBS_SIDE              = 1;
   OBS_OUT_MM            = 220.0f;
   OBS_PASS_MM           = 260.0f;
@@ -1457,7 +1457,8 @@ void executeCLICommand(const char* rawCmd) {
   }
   else if (strncmp(cmd, "obsd=", 5) == 0) {
     OBS_TRIG_MM = constrain(atoi(cmd + 5), 60, 600);
-    Serial.printf("obsd=%d mm (go 'save' de luu)\n", OBS_TRIG_MM);
+    saveConfigToNVS();
+    Serial.printf(">>> obsd=%d mm (da luu NVS)\n", OBS_TRIG_MM);
   }
   else if (strncmp(cmd, "obsside=", 8) == 0) {
     OBS_SIDE = (atoi(cmd + 8) < 0) ? -1 : 1;
@@ -1809,6 +1810,15 @@ void loop() {
       vRefMMS = max(vRefMMS, 1250.0f * speedScale);
     }
   }
+  bool inHustShortcut = (!USE_FREE_MAP && zType == Z_SHORTCUT);
+  // Giảm tốc sớm ngay khi thấy vật cản ở cự ly OBS_TRIG_MM + 130mm để kịp phanh gọn, không tông qua vật cản!
+  if (ENABLE_VL53L0X && tofOk && !inHustShortcut && (OBS_MODE == 1 || OBS_MODE == 2) &&
+      turnStage == 0 && obsStage == 0 && !obsPaused && !finishBraking &&
+      totalDistMM > 40.0f && millis() >= obsCooldownUntilMs &&
+      tofValid && tofDistMM <= (uint16_t)(OBS_TRIG_MM + 130)) {
+    vRefMMS = min(vRefMMS, 420.0f);
+  }
+
   float vAccelCap = vCmdPrev + A_ACCEL_MMSS * dt;
   if (vRefMMS > vAccelCap) vRefMMS = vAccelCap;
   vCmdPrev = vRefMMS;
@@ -1816,10 +1826,9 @@ void loop() {
   SensorResult sr = readLineSensors(zType, fabsf(dsMM));
 
   // 2b. XỬ LÝ VẬT CẢN TRÊN LINE BẰNG VL53L0X (OBS_MODE=1: Dừng chờ | OBS_MODE=2: Né vòng quay lại line)
-  bool inHustShortcut = (!USE_FREE_MAP && zType == Z_SHORTCUT);
   if (ENABLE_VL53L0X && tofOk && !inHustShortcut && turnStage == 0 && !finishBraking && obsStage == 0 && !obsPaused) {
-    if ((OBS_MODE == 1 || OBS_MODE == 2) && totalDistMM > 300.0f &&
-        millis() >= obsCooldownUntilMs && tofNearCnt >= 3) {
+    if ((OBS_MODE == 1 || OBS_MODE == 2) && totalDistMM > 40.0f &&
+        millis() >= obsCooldownUntilMs && tofNearCnt >= 2) {
       if (OBS_MODE == 1) {
         obsPaused = true;
         obsClearSinceMs = 0;
@@ -1838,6 +1847,7 @@ void loop() {
         obsStartMM    = totalDistMM;
         freePendDir   = 0;
         freeLostCnt   = 0;
+        resetWheelPI();
         appendRunTrace("OBS%c@%.0f(d%u) ", (OBS_SIDE > 0 ? 'R' : 'L'), totalDistMM, (unsigned)tofDistMM);
         Serial.printf(">>> OBSTACLE %u mm @ s=%.0f mm -> AVOID %s!\n",
                       (unsigned)tofDistMM, totalDistMM, (OBS_SIDE > 0 ? "RIGHT" : "LEFT"));
@@ -1880,9 +1890,13 @@ void loop() {
     obsStageT += dt;
     int cmdL = 0, cmdR = 0;
     if (obsStage == 1) {
-      // Phanh dừng gọn trước vật cản
-      cmdL = 0; cmdR = 0;
-      if ((obsStageT >= 0.05f && fabsf(vCenter) < 45.0f) || obsStageT >= 0.14f) {
+      // Phanh gấp chủ động trước vật cản (giật lùi nhẹ khi đang chạy nhanh >220mm/s rồi khóa bánh)
+      if (vCenter > 220.0f && obsStageT < 0.055f) {
+        cmdL = -50; cmdR = -50;
+      } else {
+        cmdL = 0; cmdR = 0;
+      }
+      if ((obsStageT >= 0.045f && fabsf(vCenter) < 45.0f) || obsStageT >= 0.14f) {
         char l1[32], l2[32];
         snprintf(l1, sizeof(l1), "Dist: %u mm", (unsigned)tofDistMM);
         snprintf(l2, sizeof(l2), "Bypass -> %s", (OBS_SIDE > 0) ? "RIGHT" : "LEFT");
