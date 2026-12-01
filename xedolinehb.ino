@@ -59,6 +59,7 @@ int     OBS_TRIG_MM        = 160;    // Khoảng cách phát hiện vật cản 
 int8_t  OBS_SIDE           = 1;      // +1: né sang PHẢI | -1: né sang TRÁI (lệnh obsside=1/-1)
 float   OBS_OUT_MM         = 220.0f; // Quãng đi chéo tách khỏi line khi né (mm, lệnh obsout=)
 float   OBS_PASS_MM        = 260.0f; // Quãng đi song song vượt chiều dài vật cản (mm, lệnh obspass=)
+int     TOF_OFFSET_MM      = -20;    // Bù sai số tĩnh VL53L0X (mm): thực 80mm / đo 100mm -> -20mm (lệnh tofoff=)
 
 bool USE_HONEYCOMB_ROUTE_A = true;   // true: Phương án A | false: Phương án B
 bool ENABLE_FEEDFORWARD    = true;
@@ -479,6 +480,7 @@ Adafruit_SSD1306 display(128, 64, &Wire, -1);
 Adafruit_VL53L0X lox;
 bool          oledOk             = false;
 bool          tofOk              = false;
+uint16_t      tofRawMM           = 2000;
 uint16_t      tofDistMM          = 2000;
 bool          tofValid           = false;
 uint8_t       tofNearCnt         = 0;
@@ -591,6 +593,7 @@ void saveConfigToNVS() {
     prefs.putChar("obsSide", OBS_SIDE);
     prefs.putFloat("obsOut", OBS_OUT_MM);
     prefs.putFloat("obsPass", OBS_PASS_MM);
+    prefs.putInt("tofOff", TOF_OFFSET_MM);
     prefs.putBool("routeA", USE_HONEYCOMB_ROUTE_A);
     prefs.putFloat("mapSc", MAP_SCALE);
     prefs.putFloat("sensX", SENSOR_OFFSET_MM);
@@ -643,6 +646,7 @@ void loadConfigFromNVS() {
     int8_t vObsS  = prefs.getChar("obsSide", 1);
     float vObsOut = prefs.getFloat("obsOut", 220.0f);
     float vObsPas = prefs.getFloat("obsPass", 260.0f);
+    int   vTofOff = prefs.getInt("tofOff", -20);
     float vMapSc  = prefs.getFloat("mapSc", 0.85f);
     float vSensX  = prefs.getFloat("sensX", 170.0f);
     float vCoast  = prefs.getFloat("coast", 13.0f);
@@ -665,6 +669,7 @@ void loadConfigFromNVS() {
     OBS_SIDE              = (vObsS < 0) ? -1 : 1;
     OBS_OUT_MM            = isfinite(vObsOut) ? constrain(vObsOut, 100.0f, 450.0f)  : 220.0f;
     OBS_PASS_MM           = isfinite(vObsPas) ? constrain(vObsPas, 100.0f, 600.0f)  : 260.0f;
+    TOF_OFFSET_MM         = constrain(vTofOff, -100, 100);
     USE_HONEYCOMB_ROUTE_A = prefs.getBool("routeA", true);
     MAP_SCALE             = isfinite(vMapSc)  ? constrain(vMapSc,  0.50f, 1.20f)    : 0.85f;
     SENSOR_OFFSET_MM      = isfinite(vSensX)  ? constrain(vSensX,  20.0f, 300.0f)   : 170.0f;
@@ -852,8 +857,10 @@ void pollVL53L0X() {
 
   if (lox.isRangeComplete()) {
     uint16_t raw = lox.readRangeResult();
-    if (raw >= 25 && raw <= 1800) {
-      tofDistMM = raw;
+    tofRawMM = raw;
+    if (raw >= 20 && raw <= 1800) {
+      int corr = (int)raw + TOF_OFFSET_MM;
+      tofDistMM = (uint16_t)constrain(corr, 0, 1800);
       tofValid  = true;
     } else {
       tofDistMM = 2000;
@@ -1121,6 +1128,7 @@ void resetConfigToDefault() {
   OBS_SIDE              = 1;
   OBS_OUT_MM            = 220.0f;
   OBS_PASS_MM           = 260.0f;
+  TOF_OFFSET_MM         = -20;
   USE_HONEYCOMB_ROUTE_A = true;
   MAP_SCALE             = 0.85f;
   SENSOR_OFFSET_MM      = 170.0f;
@@ -1377,8 +1385,8 @@ void printStatus() {
                 USE_FREE_MAP ? "FREE_MAP" : "HUST2026", USE_FREE_MAP ? 1 : 0,
                 FREE_FINISH_MODE, FREE_BASE_SPEED,
                 currentMode + 1, profiles[currentMode].name, isRunning, ENABLE_ENCODERS);
-  Serial.printf("OLED=%s | VL53L0X=%s (dist=%umm) | ObsMode=%u (%s) Trig=%dmm Side=%+d Out=%.0f Pass=%.0f\n",
-                oledOk ? "OK" : "ERR", tofOk ? "OK" : "ERR", (unsigned)tofDistMM,
+  Serial.printf("OLED=%s | VL53L0X=%s (dist=%umm raw=%u off=%+d) | ObsMode=%u (%s) Trig=%dmm Side=%+d Out=%.0f Pass=%.0f\n",
+                oledOk ? "OK" : "ERR", tofOk ? "OK" : "ERR", (unsigned)tofDistMM, (unsigned)tofRawMM, TOF_OFFSET_MM,
                 OBS_MODE, obsModeShort(OBS_MODE), OBS_TRIG_MM, (int)OBS_SIDE, OBS_OUT_MM, OBS_PASS_MM);
   Serial.printf("Route=%c | MapScale=%.2f | Scale=%.2f MaxPWM=%d MinDyn=%d | Kp=%.2f Kd=%.2f Kff=%.2f\n",
                 USE_HONEYCOMB_ROUTE_A ? 'A' : 'B', MAP_SCALE,
@@ -1464,9 +1472,16 @@ void executeCLICommand(const char* rawCmd) {
     OBS_PASS_MM = constrain((float)atof(cmd + 8), 100.0f, 600.0f);
     Serial.printf("obspass=%.0f mm (go 'save' de luu)\n", OBS_PASS_MM);
   }
+  else if (strncmp(cmd, "tofoff=", 7) == 0) {
+    TOF_OFFSET_MM = constrain(atoi(cmd + 7), -100, 100);
+    saveConfigToNVS();
+    Serial.printf(">>> TOF_OFFSET_MM=%+d mm (raw=%u -> dist=%d mm)\n",
+                  TOF_OFFSET_MM, (unsigned)tofRawMM, constrain((int)tofRawMM + TOF_OFFSET_MM, 0, 1800));
+  }
   else if (strcmp(cmd, "tof") == 0) {
-    Serial.printf("VL53L0X ok=%d valid=%d dist=%u mm (trig=%dmm mode=%s)\n",
-                  tofOk ? 1 : 0, tofValid ? 1 : 0, (unsigned)tofDistMM, OBS_TRIG_MM, obsModeShort(OBS_MODE));
+    Serial.printf("VL53L0X ok=%d valid=%d dist=%u mm (raw=%u off=%+d | trig=%dmm mode=%s)\n",
+                  tofOk ? 1 : 0, tofValid ? 1 : 0, (unsigned)tofDistMM, (unsigned)tofRawMM, TOF_OFFSET_MM,
+                  OBS_TRIG_MM, obsModeShort(OBS_MODE));
   }
   else if (strcmp(cmd, "route=A") == 0 || strcmp(cmd, "route=a") == 0) {
     USE_HONEYCOMB_ROUTE_A = true;
@@ -1554,7 +1569,7 @@ void executeCLICommand(const char* rawCmd) {
   }
   else {
     Serial.println("CLI: go | stop | calib | dump | status | save | resetnvs | enc | ir | tof | mode1..3 | route=A/B");
-    Serial.println("     freemap=1/0 | fstop=0/1/2 | fv= | obs=0..3 | obsd= | obsside=1/-1 | obsout= | obspass=");
+    Serial.println("     freemap=1/0 | fstop=0/1/2 | fv= | obs=0..3 | obsd= | obsside=1/-1 | obsout= | obspass= | tofoff=");
     Serial.println("     kp= kd= kff= | ffsign=1/-1 | maxv= | boost= | exp= | piv= | sensx= | scale= | coast= | sstop=");
   }
 }
