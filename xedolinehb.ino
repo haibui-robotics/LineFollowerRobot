@@ -75,7 +75,7 @@ const bool ACTIVE_ON_BLACK = false;  // false: line đen ADC THẤP, nền trắ
 
 // Thông số cơ khí & vật lý
 float MAP_SCALE        = 0.85f;  // 0.85 cho sa bàn in 85% | 1.00 cho sa bàn thi đấu chuẩn (lệnh scale=)
-float SENSOR_OFFSET_MM = 170.0f;
+float SENSOR_OFFSET_MM = 105.0f;
 float CHAIN_COAST_MM   = 13.0f;  // trừ quãng phanh turnStage 15 trước khi xoay (lệnh coast=)
 float A_BRAKE_MMSS     = 3800.0f;
 float A_ACCEL_MMSS     = 3500.0f;
