@@ -1,17 +1,14 @@
 /*
- * ============================================================================
- *  ROBOT DÒ LINE FREE MAP — BẢN RÚT GỌN CHO BUỔI SHOWOFF (KHÔNG VẬT CẢN)
- *  Cực gọn (~520 dòng), loop() chỉ 12 dòng, tách rõ 6 hàm độc lập dễ đọc:
- *   1. Đọc 8 mắt IR + Đảo màu tự động (nền đen line trắng) + Lọc nhánh chữ Y
- *   2. Bám line PD + Tự giảm tốc khi vào cua gắt (ôm mượt cụm 6 cua R80)
- *   3. Phân biệt Góc vuông 90° / Góc nhọn với Ngã 3 chữ T bẫy / Ngã 4 chữ X
- *   4. Bắc cầu đoạn đứt line thẳng & Quét tìm line khi văng cua
- *   5. Tự dừng đích (ô trắng viền đen hoặc vạch đen dày >= 65mm) & Bảo vệ mất line
- *
- *  NÚT BẤM (dùng chung dữ liệu Calib IR trong NVS "hrc2026"):
- *   - BTN_START (GPIO13): Nhấn ngắn = Chạy / Dừng khẩn cấp | Giữ 1s = Calib 8 mắt IR
- *   - BTN_MODE  (GPIO12): Nhấn ngắn = Đổi tốc độ (CHAM / VUA / NHANH)
- * ============================================================================
+ 1. Đọc 8 mắt IR + Đảo màu tự động (nền đen line trắng) + Lọc nhánh chữ Y
+ 2. Bám line PD + Tự giảm tốc khi vào cua gắt (ôm mượt cụm 6 cua R80)
+ 3. Phân biệt Góc vuông 90° / Góc nhọn với Ngã 3 chữ T bẫy / Ngã 4 chữ X
+ 4. Bắc cầu đoạn đứt line thẳng & Quét tìm line khi văng cua
+ 5. Tự dừng đích (ô trắng viền đen hoặc vạch đen dày >= 65mm) & Bảo vệ mất line
+
+ NÚT BẤM (dùng chung dữ liệu Calib IR trong NVS "hrc2026"):
+ - BTN_START (GPIO13): Nhấn ngắn = Chạy / Dừng khẩn cấp | Giữ 1s = Calib 8 mắt IR
+ - BTN_MODE  (GPIO12): Nhấn ngắn = Đổi tốc độ (CHAM / VUA / NHANH)
+
  */
 
 #include <Arduino.h>
@@ -39,7 +36,7 @@ const float SENSOR_OFFSET_MM = 105.0f;       // Khoảng cách trục bánh -> t
 const float COAST_MM         = 13.0f;        // Bù trôi quán tính khi phanh
 const int   PWM_PIVOT_MIN    = 64;           // PWM tối thiểu thắng ma sát xoay
 
-// 3 mức tốc độ đã hạ chuẩn cho động cơ 1650mm/s để ôm mượt 6 cua R80 liên tiếp:
+// 3 mức tốc độ đã hạ chuẩn cho động cơ 1650mm/s để ôm mượt 6 cua 
 // {Tên, PWM nền, PWM tối đa, Kp, Kd}
 struct ModeCfg { const char* name; int basePWM, maxPWM; float kp, kd; };
 const ModeCfg MODES[3] = {
@@ -201,7 +198,7 @@ void updateOdometry(float dt) {
   speedMMS = 0.35f * (dsMM / dt) + 0.65f * speedMMS;
 
   // Không cộng quãng đường khi đang xoay tại chỗ
-  if (turnStage != 2 && turnStage != 25) {
+  if (turnStage != 2 && turnStage != 25 && turnStage != 26) {
     distMM = max(0.0f, distMM + dsMM);
     postTurnMM += fabsf(dsMM);
   }
@@ -234,8 +231,13 @@ void readSensors() {
   for (int i = 0; i < 8; i++) {
     s[i] = inverted ? (1.0f - dark[i]) : dark[i];
     if (s[i] < 0.25f) s[i] = 0.0f;
-    sClean[i] = s[i];
   }
+  // Chống nhiễu mép trắng ngoài khung đen khi ở vùng đảo màu
+  if (inverted && (s[1] + s[2] + s[3] + s[4] + s[5] + s[6]) > 0.35f) {
+    if (dark[1] > 0.50f) s[0] = 0.0f;
+    if (dark[6] > 0.50f) s[7] = 0.0f;
+  }
+  for (int i = 0; i < 8; i++) sClean[i] = s[i];
 
   // Nếu có >= 2 cụm (ngã chữ Y), chỉ giữ cụm gần lastErr nhất để không giật lái
   int clS[4], clE[4], clCnt = 0; bool inCl = false;
@@ -262,8 +264,8 @@ void readSensors() {
   sr.tJunc     = !inverted && s[0] > 0.45f && s[7] > 0.45f && sr.activeCnt >= 5;
   sr.leftL     = !inverted && s[0] > 0.45f && s[1] > 0.45f && (s[2] > 0.40f || s[3] > 0.40f) && s[7] < 0.35f;
   sr.rightL    = !inverted && s[7] > 0.45f && s[6] > 0.45f && (s[5] > 0.40f || s[4] > 0.40f) && s[0] < 0.35f;
-  sr.leftEdge  = !inverted && s[0] > 0.50f && s[7] < 0.30f;
-  sr.rightEdge = !inverted && s[7] > 0.50f && s[0] < 0.30f;
+  sr.leftEdge  = s[0] > 0.50f && s[7] < 0.30f;
+  sr.rightEdge = s[7] > 0.50f && s[0] < 0.30f;
   sr.allDark   = !inverted && darkCnt >= 7;
   if (sumS >= 0.40f && sr.activeCnt > 0) { sr.hasLine = true; sr.error = sumW / sumS; }
 
@@ -366,9 +368,16 @@ bool handleCorner90(float dt) {
       else { int pv = constrain(PWM_PIVOT_MIN + (int)(0.9f * rem), PWM_PIVOT_MIN, 130); L = turnDir * pv; R = -L; }
       break;
     }
-    case 25:
-      if ((sr.hasLine && sr.activeCnt <= 4 && fabsf(sr.error) < 2.2f) || turnT > 1.05f) done = true;
-      else { int8_t sw = (turnT < 0.35f) ? turnDir : -turnDir; L = sw * PWM_PIVOT_MIN; R = -L; }
+    case 25: { // Quét tiếp cùng chiều bằng góc Encoder (tới 145° cho góc nhọn)
+      float rot = turnDir * (turnStartAng - angleDeg);
+      if (sr.hasLine && sr.activeCnt <= 4 && fabsf(sr.error) < 2.2f) done = true;
+      else if (rot >= 145.0f || turnT > 0.45f) { turnStage = 26; turnT = 0; }
+      else { int pv = PWM_PIVOT_MIN + 14; L = turnDir * pv; R = -L; }
+      break;
+    }
+    case 26: // Đảo chiều quét ngược lại nếu bị xoay lố nhẹ góc 90°
+      if ((sr.hasLine && sr.activeCnt <= 4 && fabsf(sr.error) < 2.2f) || turnT > 0.70f) done = true;
+      else { int pv = PWM_PIVOT_MIN + 14; L = -turnDir * pv; R = -L; }
       break;
   }
 
@@ -413,7 +422,9 @@ void followLinePD() {
 void handleLostLine() {
   bool hadEdge = (recentEdgeDir != 0) && ((distMM - recentEdgeMM) <= 45.0f);
   if (!lostInit) {
-    lostInit = true; lostAngle = angleDeg; lostErrSnap = lastErr;
+    lostInit = true;
+    lostStartMM = distMM; lostStartMs = millis();
+    lostAngle = angleDeg; lostErrSnap = lastErr;
     lostDir = hadEdge ? recentEdgeDir : ((lastErr >= 0) ? 1 : -1);
   }
   unsigned long lostMs = millis() - lostStartMs;
