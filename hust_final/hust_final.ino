@@ -128,8 +128,9 @@ const bool ENABLE_STALL_RECOVERY  = true;
 // Tham số có thể chỉnh qua CLI & lưu NVS
 uint8_t startCheckpoint    = CP_START;
 bool USE_HONEYCOMB_ROUTE_A = true;    // true: Phương án A | false: Phương án B
-float MAP_SCALE            = 0.85f;   // 0.85: sân in test 85% | 1.00: sân thi đấu chung kết chuẩn (lệnh scale=)
-float SENSOR_OFFSET_MM     = 105.0f;  // khoảng cách trục động cơ -> dãy IR (lệnh sensx=)
+float MAP_SCALE            = 1.00f;   // 1.00: sân thi đấu chung kết chuẩn 100% | 0.85: sân test 85% (lệnh scale=)
+float SENSOR_OFFSET_MM     = 100.5f;  // khoảng cách trục bánh -> 2 mắt GIỮA s[3],s[4] thanh cong (lệnh sensx=)
+float CURVED_BAR_ARC_MM    = 15.0f;   // độ cong thụt lùi từ mắt giữa s[3..4] về 2 mắt ngoài s[0],s[7] (lệnh arc=, thanh thẳng = 0)
 float CHAIN_COAST_MM       = 18.0f;   // trừ quãng trôi phanh đo thực tế từ log ở 76 PWM (lệnh coast=)
 float A_BRAKE_MMSS         = 3800.0f;
 float A_ACCEL_MMSS         = 3500.0f;
@@ -388,6 +389,7 @@ float   straightLockUntilMM = -1.0f, straightLockHead = 0.0f;
 
 bool  finishBraking = false;
 float finishEntryMM = 0.0f;
+float finishArcCompMM = 0.0f;
 
 // OLED + VL53L0X
 bool oledOk = false, tofOk = false, tofValid = false;
@@ -485,6 +487,7 @@ void saveConfigToNVS() {
     prefs.putBool("routeA", USE_HONEYCOMB_ROUTE_A);
     prefs.putFloat("mapSc", MAP_SCALE);
     prefs.putFloat("sensX2", SENSOR_OFFSET_MM);
+    prefs.putFloat("arcMM", CURVED_BAR_ARC_MM);
     prefs.putFloat("coast", CHAIN_COAST_MM);
     prefs.putFloat("sStop", S_STOP_FINISH_MM);
     prefs.putFloat("maxV", MAX_SPEED_MMS);
@@ -532,6 +535,8 @@ void loadConfigFromNVS() {
       MAP_SCALE             = isfinite(vMapSc) ? constrain(vMapSc, 0.50f, 1.20f) : MAP_SCALE;
       float vSensX          = prefs.getFloat("sensX2", SENSOR_OFFSET_MM);
       SENSOR_OFFSET_MM      = isfinite(vSensX) ? constrain(vSensX, 20.0f, 300.0f) : SENSOR_OFFSET_MM;
+      float vArc            = prefs.getFloat("arcMM", CURVED_BAR_ARC_MM);
+      CURVED_BAR_ARC_MM     = isfinite(vArc) ? constrain(vArc, 0.0f, 45.0f) : CURVED_BAR_ARC_MM;
       float vCoast          = prefs.getFloat("coast", CHAIN_COAST_MM);
       CHAIN_COAST_MM        = isfinite(vCoast) ? constrain(vCoast, 0.0f, 40.0f) : CHAIN_COAST_MM;
       float vSStop          = prefs.getFloat("sStop", S_STOP_FINISH_MM);
@@ -867,7 +872,7 @@ SensorResult readLineSensors(ZoneType zType, float dsAbsMM) {
         if (invExitDistMM >= 25.0f || !inInvWindow) {
           invertedMode = false; invExitDistMM = 0.0f;
           if (inInvWindow && sEff >= 1650.0f * ms)
-            totalDistMM = max(0.0f, 1818.0f * ms - SENSOR_OFFSET_MM);
+            totalDistMM = max(0.0f, 1818.0f * ms - max(20.0f, SENSOR_OFFSET_MM - CURVED_BAR_ARC_MM));
         }
       } else invExitDistMM = 0.0f;
     }
@@ -937,12 +942,21 @@ SensorResult readLineSensors(ZoneType zType, float dsAbsMM) {
     sumS += sClean[i];
   }
 
-  res.tJunction   = (!invertedMode) && (s[0] > 0.45f && s[7] > 0.45f) && (res.activeCount >= 5);
-  res.leftBranch  = (!invertedMode) && (s[0] > 0.45f && s[1] > 0.45f && s[2] > 0.45f) && (s[7] < 0.40f);
-  res.rightBranch = (!invertedMode) && (s[7] > 0.45f && s[6] > 0.45f && s[5] > 0.45f) && (s[0] < 0.40f);
+  // Nhận diện giao cắt tối ưu cho thanh CONG 8 mắt (vẫn tương thích 100% thanh thẳng khi arc=0):
+  // Trên thanh cong, khi 2 mắt ngoài s[0]/s[7] chạm vạch ngang 18mm thì mắt giữa s[3]/s[4] đã đi qua rồi
+  // -> không bắt buộc activeCount >= 5; nhánh trái/phải cho phép 2 mắt ngoài + mắt kế chớm chạm.
+  bool leftOuter  = (s[0] > 0.45f) || (s[1] > 0.50f);
+  bool rightOuter = (s[7] > 0.45f) || (s[6] > 0.50f);
+  res.tJunction   = (!invertedMode) && ((s[0] > 0.45f && s[7] > 0.45f) || (leftOuter && rightOuter && res.activeCount >= 3));
+  res.leftBranch  = (!invertedMode) && (s[7] < 0.40f) &&
+                    ((s[0] > 0.45f && s[1] > 0.45f && (s[2] > 0.25f || res.activeCount >= 3)) ||
+                     (s[1] > 0.45f && s[2] > 0.45f && s[3] > 0.40f && s[0] > 0.25f));
+  res.rightBranch = (!invertedMode) && (s[0] < 0.40f) &&
+                    ((s[7] > 0.45f && s[6] > 0.45f && (s[5] > 0.25f || res.activeCount >= 3)) ||
+                     (s[6] > 0.45f && s[5] > 0.45f && s[4] > 0.40f && s[7] > 0.25f));
   res.ySplit      = (!invertedMode) && ((clCnt >= 2) || (res.activeCount >= 4));
-  res.leftEdge    = (!invertedMode) && ((s[0] > 0.45f) || (s[1] > 0.50f));
-  res.rightEdge   = (!invertedMode) && ((s[7] > 0.45f) || (s[6] > 0.50f));
+  res.leftEdge    = (!invertedMode) && leftOuter;
+  res.rightEdge   = (!invertedMode) && rightOuter;
 
   if (sumS >= 0.40f && res.activeCount > 0) {
     res.hasLine = true;
@@ -954,10 +968,10 @@ SensorResult readLineSensors(ZoneType zType, float dsAbsMM) {
       uint8_t idxSU  = USE_HONEYCOMB_ROUTE_A ? 13 : 9;
       uint8_t idxHIn = USE_HONEYCOMB_ROUTE_A ? 14 : 10;
       // Thân S/U (j=13) & đáy chữ U có 3 vạch gờ giảm tốc (j=14): đoạn đi thẳng,
-      // chặn cú giật lái 2 bên khi mắt quét qua thanh ngang/vạch gờ (activeCount >= 3)!
-      if (jncIdx == idxSU  && sEff >= (12120.0f * ms + rShift) && sEff <= (12560.0f * ms + rShift) && res.activeCount >= 3 && fabsf(err) > 0.6f) err = 0.0f;
-      if (jncIdx == idxHIn && sEff <= (13050.0f * ms + rShift) && res.activeCount >= 3 && fabsf(err) > 0.5f) err = 0.0f;
-    } else if (zType == Z_BUMP && res.activeCount >= 3 && err < -0.8f) {
+      // chặn cú giật lái 2 bên khi mắt thanh cong quét qua thanh ngang/vạch gờ!
+      if (jncIdx == idxSU  && sEff >= (12120.0f * ms + rShift) && sEff <= (12560.0f * ms + rShift) && (res.activeCount >= 3 || res.tJunction) && fabsf(err) > 0.6f) err = 0.0f;
+      if (jncIdx == idxHIn && sEff <= (13050.0f * ms + rShift) && (res.activeCount >= 3 || res.tJunction) && fabsf(err) > 0.5f) err = 0.0f;
+    } else if (zType == Z_BUMP && (res.activeCount >= 3 || res.tJunction) && err < -0.8f) {
       err = 0.0f;
     }
     res.error = err;
@@ -1008,7 +1022,7 @@ void startRun() {
   lastSharpDir = 0; lastPwmL = lastPwmR = 100;
   lostStartMM = totalDistMM; lostStartMs = millis(); lostSearchStartMs = 0;
   noLineSinceMs = 0; offMatSinceMs = 0;
-  finishBraking = false; finishEntryMM = 0.0f;
+  finishBraking = false; finishEntryMM = 0.0f; finishArcCompMM = 0.0f;
   obsStage = 0; obsStageT = obsBaseHead = obsStartMM = 0.0f;
   obsCooldownUntilMs = 0; tofNearCnt = 0;
   stallStartMs = reverseUntilMs = 0; stallRetries = 0;
@@ -1047,8 +1061,8 @@ void printStatus() {
   Serial.printf("CP=%s | Mode=%d(%s) | Route=%c | Scale=%.2f | Kp=%.1f Kd=%.1f Kff=%.1f\n",
                 cpName(startCheckpoint), currentMode + 1, profiles[currentMode].name,
                 USE_HONEYCOMB_ROUTE_A ? 'A' : 'B', MAP_SCALE, kp, kd, kff);
-  Serial.printf("SensX=%.1f Coast=%.1f SStop=%.0f MaxV=%.0f PivMin=%d Exp=%.2f Boost=%.2f FFsign=%+.0f\n",
-                SENSOR_OFFSET_MM, CHAIN_COAST_MM, S_STOP_FINISH_MM, MAX_SPEED_MMS,
+  Serial.printf("SensX=%.1f Arc=%.1f Coast=%.1f SStop=%.0f MaxV=%.0f PivMin=%d Exp=%.2f Boost=%.2f FFsign=%+.0f\n",
+                SENSOR_OFFSET_MM, CURVED_BAR_ARC_MM, CHAIN_COAST_MM, S_STOP_FINISH_MM, MAX_SPEED_MMS,
                 PWM_PIVOT_MIN, CURVE_EXP, EDGE_BOOST_MAX, FF_SIGN);
   Serial.printf("ToF=%s dist=%umm (off=%+d) | CompaObs: Trig=%dmm Side=%+d Out=%.0f Pass=%.0f\n",
                 tofOk ? "OK" : "ERR", (unsigned)tofDistMM, TOF_OFFSET_MM,
@@ -1084,6 +1098,7 @@ void executeCLICommand(const char* rawCmd) {
   else if (strcmp(cmd, "enc") == 0) { debugEncoderMode = !debugEncoderMode; debugSensorMode = false; resetEncoders(); prevTickL = prevTickR = 0; headingDeg = 0; }
   else if (strncmp(cmd, "scale=", 6) == 0)   { MAP_SCALE = constrain((float)atof(cmd + 6), 0.50f, 1.20f); computeBackwardBrakeProfile(); Serial.printf("scale=%.2f\n", MAP_SCALE); }
   else if (strncmp(cmd, "sensx=", 6) == 0)   { SENSOR_OFFSET_MM = constrain((float)atof(cmd + 6), 20.0f, 300.0f); Serial.printf("sensx=%.1f\n", SENSOR_OFFSET_MM); }
+  else if (strncmp(cmd, "arc=", 4) == 0)     { CURVED_BAR_ARC_MM = constrain((float)atof(cmd + 4), 0.0f, 45.0f); Serial.printf("arc=%.1f\n", CURVED_BAR_ARC_MM); }
   else if (strncmp(cmd, "coast=", 6) == 0)   { CHAIN_COAST_MM = constrain((float)atof(cmd + 6), 0.0f, 40.0f); Serial.printf("coast=%.1f\n", CHAIN_COAST_MM); }
   else if (strncmp(cmd, "sstop=", 6) == 0)   { S_STOP_FINISH_MM = constrain((float)atof(cmd + 6), 50.0f, 400.0f); Serial.printf("sstop=%.0f\n", S_STOP_FINISH_MM); }
   else if (strncmp(cmd, "kp=", 3) == 0)      { kp = profiles[currentMode].kp = constrain((float)atof(cmd + 3), 0.0f, 200.0f); }
@@ -1096,7 +1111,7 @@ void executeCLICommand(const char* rawCmd) {
   else if (strncmp(cmd, "obsout=", 7) == 0)  { OBS_OUT_MM = constrain((float)atof(cmd + 7), 100.0f, 450.0f); }
   else if (strncmp(cmd, "obspass=", 8) == 0) { OBS_PASS_MM = constrain((float)atof(cmd + 8), 100.0f, 600.0f); }
   else if (strncmp(cmd, "tofoff=", 7) == 0)  { TOF_OFFSET_MM = constrain(atoi(cmd + 7), -100, 100); saveConfigToNVS(); }
-  else Serial.println("CLI: go|stop|calib|dump|status|save|mode1..4|cp=0..2|route=A/B|scale=|sensx=|coast=|sstop=|kp=|kd=|kff=|obsd=|obsside=|obsout=|obspass=|tofoff=|ir|enc");
+  else Serial.println("CLI: go|stop|calib|dump|status|save|mode1..4|cp=0..2|route=A/B|scale=|sensx=|arc=|coast=|sstop=|kp=|kd=|kff=|obsd=|obsside=|obsout=|obspass=|tofoff=|ir|enc");
 }
 
 void pollSerialNonBlocking() {
@@ -1422,9 +1437,10 @@ void loop() {
   if (!inCompaLeg && ENABLE_FINISH_STOP && zType == Z_FINISH) {
     if (!finishBraking && !invertedMode && (sr.tJunction || sr.activeCount >= 5 || sSensor >= (15380.0f * ms + rShift))) {
       finishBraking = true; finishEntryMM = totalDistMM;
+      finishArcCompMM = sr.tJunction ? CURVED_BAR_ARC_MM : 0.0f;
     }
     if (finishBraking) {
-      float effStopMM = min(S_STOP_FINISH_MM, max(185.0f, 300.0f * ms - 35.0f));
+      float effStopMM = max(140.0f, min(S_STOP_FINISH_MM, max(185.0f, 300.0f * ms - 35.0f)) - finishArcCompMM);
       float sRem = effStopMM - (totalDistMM - finishEntryMM);
       if (sRem <= 8.0f) {
         stopRobot("FINISH!");
@@ -1465,16 +1481,17 @@ void loop() {
     // Chờ chạm góc cuối chữ S sau khi qua thân chữ T (~3290mm) -> neo về tọa độ HUST chuẩn và chạy tiếp PLAN_A/B!
     if (sSensor >= 3600.0f * ms && sSensor <= 4700.0f * ms && (sr.leftBranch || sr.tJunction)) {
       const TurnEvent &ev = activePlan[idxEndS];
+      float compaSensOff = max(20.0f, SENSOR_OFFSET_MM - CURVED_BAR_ARC_MM);
       inCompaLeg = false;
       appendRunTrace("CHUST@%.0f ", totalDistMM);
-      totalDistMM = max(0.0f, (12120.0f * ms + rShift) - SENSOR_OFFSET_MM);
+      totalDistMM = max(0.0f, (12120.0f * ms + rShift) - compaSensOff);
       jncIdx = idxEndS + 1;
       absRefHead = cleanHeadDeg;
       forcedDir = ev.dir; forcedDeg = ev.deg;
       forcedPureEnc = true; forcedUseAbs = true;
       forcedTargetHead = absRefHead + ev.absDeg;
       advHoldHead = cleanHeadDeg; forcedChainExitS = -1.0f;
-      forcedAdvMM = max(25.0f, SENSOR_OFFSET_MM - 22.0f - effCoast);
+      forcedAdvMM = max(18.0f, compaSensOff - 22.0f - effCoast);
       turnStage = 1; turnStageT = 0.0f; turnStartMM = totalDistMM; turnStartHead = headingDeg;
     }
   } else if (!inCompaLeg && forcedDir == 0 && jncIdx < activePlanLen) {
@@ -1554,8 +1571,11 @@ void loop() {
             if      (curIdx == idxPsplitRet) anchorS = 9250.0f * ms + rShift;
             else if (curIdx == idxEndS)      anchorS = 12120.0f * ms + rShift;
             else if (curIdx == idxHIn)       anchorS = 13120.0f * ms + rShift;
+            // Trên thanh cong, nếu kích bằng 2 mắt ngoài (T / nhánh trái-phải) thì điểm chạm thụt gần trục bánh hơn CURVED_BAR_ARC_MM
+            bool trigByOuter = sr.tJunction || sr.leftBranch || sr.rightBranch;
+            float trigSensOff = trigByOuter ? max(20.0f, SENSOR_OFFSET_MM - CURVED_BAR_ARC_MM) : SENSOR_OFFSET_MM;
             appendRunTrace("J%u@%.0f ", curIdx, totalDistMM);
-            totalDistMM = max(0.0f, anchorS - SENSOR_OFFSET_MM);
+            totalDistMM = max(0.0f, anchorS - trigSensOff);
             missedRecovery = false;
             jncIdx++;
 
@@ -1574,10 +1594,10 @@ void loop() {
               forcedTargetHead = absRefHead + ev.absDeg;
               advHoldHead      = cleanHeadDeg;
               forcedChainExitS = -1.0f;
-              // Trừ thêm effCoast; riêng idxHIn (J14) đo log bị lố Tây ~25mm -> luôn rút còn ~42mm để trục chữ H chuẩn tâm!
+              // Trừ effCoast + bù độ cong thanh IR để trục bánh xe dừng chuẩn tâm góc trước khi xoay!
               forcedAdvMM = (curIdx == idxHIn)
-                            ? max(15.0f, SENSOR_OFFSET_MM - 45.0f - effCoast)
-                            : max(25.0f, SENSOR_OFFSET_MM - 22.0f - effCoast);
+                            ? max(15.0f, trigSensOff - (trigByOuter ? 30.0f : 45.0f) - effCoast)
+                            : max(18.0f, trigSensOff - 22.0f - effCoast);
               turnStage = 1; turnStageT = 0.0f; turnStartMM = totalDistMM; turnStartHead = headingDeg;
             }
           }

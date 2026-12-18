@@ -19,7 +19,19 @@
  *                               Giữ 1s    = Đổi chế độ vật cản (OFF -> STOP -> AVD-R -> AVD-L)
  * ============================================================================
  */
+/*
+- Vân hành theo chu kì là 200Hz, 5ms/lần -> lấy dữ liệu từ cb-> ra lệnh đc vs tính toán kc 
+-4 tầng ưu tiên
+-Thuật toán PD -> chạy bám line, tại sao dùng thành phần I, enconder+ odometry-> tính toán khoảng cách xe đi, góc xoay của xe
+-Phần cứng: line 8 mắt -> digital , analog 0-4095  lưu vào bộ nhớ ram của esp
+            driver tb6612
+-tầng xử lý:
+   tầng 1: ô an toàn, dừng đích
+   tầng 2:b góc vuông 90, góc nhón
+   tầng 3: bám line PD, tự động giảm tốc theo hàm mũ
+   tầng 4: mất line
 
+*/
 #include <Arduino.h>
 #include <Preferences.h>
 #include <Wire.h>
@@ -76,7 +88,7 @@ float SENSOR_OFFSET_MM    = 105.0f; // Khoảng cách trục động cơ -> dãy
 float CHAIN_COAST_MM      = 13.0f;
 float A_BRAKE_MMSS        = 3800.0f;
 float A_ACCEL_MMSS        = 3500.0f;
-float S_STOP_FINISH_MM    = 235.0f;
+float S_STOP_FINISH_MM    = 155.0f;
 float MAX_SPEED_MMS       = 1050.0f;
 int   PWM_PIVOT_MIN       = 64;
 float CURVE_EXP           = 1.35f;
@@ -208,6 +220,7 @@ float   turnStartMM = 0.0f, turnStartHead = 0.0f, turnHoldHead = 0.0f;
 
 bool  finishBraking = false;
 float finishEntryMM = 0.0f;
+unsigned long finishEntryMs = 0;
 
 // OLED + VL53L0X + Vật cản
 bool oledOk = false, tofOk = false, tofValid = false;
@@ -629,8 +642,8 @@ SensorResult readLineSensors(float dsAbsMM) {
   res.tJunction = (!invertedMode) && (s[0] > 0.45f && s[7] > 0.45f) && (res.activeCount >= 5);
   res.leftL     = (!invertedMode) && (s[0] > 0.45f && s[1] > 0.45f && (s[2] > 0.40f || s[3] > 0.40f)) && (s[7] < 0.35f);
   res.rightL    = (!invertedMode) && (s[7] > 0.45f && s[6] > 0.45f && (s[5] > 0.40f || s[4] > 0.40f)) && (s[0] < 0.35f);
-  res.leftEdge  = (!invertedMode) && (s[0] > 0.50f) && (s[7] < 0.30f);
-  res.rightEdge = (!invertedMode) && (s[7] > 0.50f) && (s[0] < 0.30f);
+  res.leftEdge  = (s[0] > 0.50f) && (s[7] < 0.30f);
+  res.rightEdge = (s[7] > 0.50f) && (s[0] < 0.30f);
   res.allDark   = (!invertedMode) && (darkCnt >= 7);
 
   if (sumS >= 0.40f && res.activeCount > 0) {
@@ -935,7 +948,7 @@ void loop() {
       }
     } else noLineSinceMs = 0;
 
-    bool allowOffMat = (FREE_FINISH_MODE == 0) || (totalDistMM <= 1200.0f);
+    bool allowOffMat = (FREE_FINISH_MODE == 0) || (totalDistMM <= 400.0f && (millis() - runStartMs) <= 2500UL);
     if (allowOffMat && sr.allDark) {
       if (offMatSinceMs == 0) offMatSinceMs = nowMs;
       else if (nowMs - offMatSinceMs >= OFF_MAT_STOP_MS) {
@@ -1114,18 +1127,22 @@ void loop() {
     return;
   }
 
-  // 4. Dừng đích (vạch đen dày >= 65mm hoặc ô trắng viền đen)
+  // 4. Dừng đích (vạch đen dày >= 55mm hoặc ô trắng viền mảnh 2-3mm)
+  bool pastStart = (totalDistMM > 400.0f) || ((millis() - runStartMs) > 2500UL);
   if (FREE_FINISH_MODE >= 1 && turnStage == 0) {
-    if (!finishBraking && totalDistMM > 1200.0f && sr.allDark) {
+    if (!finishBraking && pastStart && sr.allDark) {
       allDarkMM += fabsf(dsMM);
-      if (allDarkMM >= 65.0f) { stopRobot("FINISH!"); return; }
+      if (allDarkMM >= 55.0f) { stopRobot("FINISH!"); return; }
     } else allDarkMM = 0.0f;
   }
   if (finishBraking) {
-    float sRem = S_STOP_FINISH_MM - (totalDistMM - finishEntryMM);
-    if (sRem <= 8.0f) { stopRobot("FINISH!"); return; }
-    vRefMMS = min(vRefMMS, sqrtf(2.0f * A_BRAKE_MMSS * sRem));
-    vCmdPrev = vRefMMS;
+    // Khóa cứng vào giữa ô Finish, bỏ qua line bên kia & dừng theo quãng đường hoặc thời gian dự phòng
+    if ((totalDistMM - finishEntryMM) >= S_STOP_FINISH_MM || (millis() - finishEntryMs) >= 380UL) {
+      stopRobot("FINISH!"); return;
+    }
+    int h = (int)(HEAD_HOLD_KP * (headingDeg - pendHead));
+    setMotorRaw(constrain(82 + h, -maxSpeed, maxSpeed), constrain(82 - h, -maxSpeed, maxSpeed));
+    return;
   }
 
   // Phanh tắt đà sau xoay
@@ -1153,8 +1170,11 @@ void loop() {
         }
       } else if (pendDir == 2) {
         if (++pendLostCnt >= 3) {
-          if (FREE_FINISH_MODE == 1 && totalDistMM > 1200.0f) { finishBraking = true; finishEntryMM = pendMM; }
+          if (FREE_FINISH_MODE == 1 && pastStart) {
+            finishBraking = true; finishEntryMM = pendMM; finishEntryMs = millis();
+          }
           pendDir = 0; pendLostCnt = 0;
+          return;
         } else {
           int baseH = constrain((int)((vRefMMS / MAX_SPEED_MMS) * 255.0f), PWM_PIVOT_MIN, 120);
           int h = (int)(HEAD_HOLD_KP * (headingDeg - pendHead));
@@ -1302,14 +1322,22 @@ void loop() {
     wasLostLine = true; straightMM = 0.0f; resetWheelPI();
     bool hadRecentEdge = (recentEdgeDir != 0) && ((totalDistMM - recentEdgeMM) <= 45.0f);
     if (!lostInit) {
-      lostInit = true; lostHeadDeg = headingDeg; lostErrSnap = lastError;
+      lostInit = true;
+      lostStartMM = totalDistMM; lostStartMs = millis();
+      lostHeadDeg = headingDeg; lostErrSnap = lastError;
       if (hadRecentEdge) lostDir = recentEdgeDir;
       else lostDir = (lastSharpDir != 0) ? lastSharpDir : ((lastError >= 0.0f) ? 1 : -1);
     }
     unsigned long lostMs = millis() - lostStartMs;
     float lostDist = fabsf(totalDistMM - lostStartMM);
     // Nếu vừa chạm mắt ngoài cùng (s[0]/s[7]) trong 45mm gần nhất -> là góc gắt/cua, TUYỆT ĐỐI không chạy thẳng bắc cầu!
-    bool wasCentered = finishBraking || (!hadRecentEdge && fabsf(lostErrSnap) < 1.2f);
+    bool wasCentered = finishBraking || (!hadRecentEdge && fabsf(lostErrSnap) < 1.5f);
+    // Dự phòng ô trắng Finish viền siêu mảnh 2-3mm: vào trắng thẳng >= 65mm hoặc >= 130ms (sau Start) -> chốt finishBraking ngay!
+    if (FREE_FINISH_MODE == 1 && !finishBraking && pastStart && wasCentered &&
+        fabsf(kappaLive) < 0.45f && (lostDist >= 65.0f || lostMs >= 130UL)) {
+      finishBraking = true; finishEntryMM = lostStartMM; finishEntryMs = lostStartMs; pendHead = lostHeadDeg;
+      return;
+    }
     bool inGap = wasCentered && (lostMs < (finishBraking ? 1500UL : 550UL)) && (lostDist < (finishBraking ? 450.0f : 260.0f));
 
     if (!wasCentered && lostMs < LOST_HOLD_MS) {

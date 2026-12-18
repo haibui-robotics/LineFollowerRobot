@@ -90,6 +90,7 @@ float   turnT = 0, brakeT = 0, postTurnMM = 999;
 
 bool  finishBraking = false;
 float finishStartMM = 0, allDarkMM = 0;
+unsigned long finishStartMs = 0;
 char  stopReason[20] = "READY";
 
 // ================= 3. NGẮT ENCODER & ĐIỀU KHIỂN ĐỘNG CƠ =================
@@ -288,7 +289,10 @@ bool checkSafetyAndFinish() {
   } else allDarkMM = 0;
 
   if (finishBraking) {
-    if ((distMM - finishStartMM) >= 210.0f) { stopRobot("FINISH!"); return true; }
+    // Khóa cứng dừng gọn giữa ô Finish (145mm hoặc tối đa 350ms), không bao giờ chạy xuyên qua sang vòng 2
+    if ((distMM - finishStartMM) >= 145.0f || (millis() - finishStartMs) >= 350UL) {
+      stopRobot("FINISH!"); return true;
+    }
     int h = (int)(2.0f * (angleDeg - pendAngle));
     setMotor(82 + h, 82 - h); // Chạy chậm thẳng vào giữa ô Finish rồi dừng
     return true;
@@ -328,8 +332,9 @@ bool handleCorner90(float dt) {
         }
       } else if (pendDir == 2) { // Chữ T cụt -> Ô trắng Đích (nếu đã đi > 1.2m)
         if (++pendLostCnt >= 3) {
-          if (distMM > 1200.0f) { finishBraking = true; finishStartMM = pendMM; }
+          if (distMM > 1200.0f) { finishBraking = true; finishStartMM = pendMM; finishStartMs = millis(); }
           pendDir = pendLostCnt = 0;
+          return true;
         } else {
           int h = (int)(2.0f * (angleDeg - pendAngle)); setMotor(95 + h, 95 - h); return true;
         }
@@ -430,11 +435,22 @@ void handleLostLine() {
   unsigned long lostMs = millis() - lostStartMs;
   float lostDist = fabsf(distMM - lostStartMM);
 
-  // Nếu trước đó đang cân giữa line (không chạm mép s0/s7) -> ĐỨT LINE -> giữ thẳng góc bắc cầu!
-  if (!hadEdge && fabsf(lostErrSnap) < 1.2f && lostMs < 550 && lostDist < 250.0f) {
-    int h = (int)(2.0f * (angleDeg - lostAngle));
-    setMotor(95 + h, 95 - h);
-  } else if (lostMs < 30) {
+  // Nếu trước đó đang cân giữa line (không chạm mép s0/s7):
+  // Đã chạy qua Start (>1.2m hoặc >3s) mà vào vùng trắng liên tục >= 65mm (hoặc >= 130ms)
+  // -> CHẮC CHẮN ĐÃ VÀO Ô TRẮNG FINISH -> khóa finishBraking dừng gọn giữa ô, không sang vòng 2!
+  bool pastStart = (distMM > 1200.0f) || ((millis() - runStartMs) > 3000UL);
+  if (!hadEdge && fabsf(lostErrSnap) < 1.5f) {
+    if (pastStart && (lostDist >= 65.0f || lostMs >= 130UL)) {
+      finishBraking = true; finishStartMM = lostStartMM; finishStartMs = lostStartMs; pendAngle = lostAngle;
+      return;
+    }
+    if (lostMs < 400 && lostDist < 150.0f) {
+      int h = (int)(2.0f * (angleDeg - lostAngle));
+      setMotor(85 + h, 85 - h);
+      return;
+    }
+  }
+  if (lostMs < 30) {
     setMotor(lastPwmL, lastPwmR); // Giữ lái cũ 30ms đầu
   } else {
     // Văng cua gắt -> xoay tại chỗ tìm lại line (450ms hướng cũ rồi đảo chiều)
@@ -465,9 +481,21 @@ void handleButtons() {
     if (!cal) { delay(300); startRun(); }
   }
   if (digitalRead(BTN_MODE) == LOW) {
-    delay(25);
-    modeIdx = (modeIdx + 1) % 3;
-    while (digitalRead(BTN_MODE) == LOW) delay(10);
+    delay(30);
+    if (digitalRead(BTN_MODE) == LOW) {
+      modeIdx = (modeIdx + 1) % 3;
+      char l1[24], l2[24];
+      snprintf(l1, sizeof(l1), "-> M%d:%s", modeIdx + 1, MODES[modeIdx].name);
+      snprintf(l2, sizeof(l2), "PWM:%d (Max:%d)", MODES[modeIdx].basePWM, MODES[modeIdx].maxPWM);
+      showBanner("DOI CHE DO", l1, l2);
+      lastOledMs = millis() + 600;
+      for (int i = 0; i <= modeIdx; i++) {
+        digitalWrite(LED_PIN, HIGH); delay(100);
+        digitalWrite(LED_PIN, LOW);  delay(100);
+      }
+      while (digitalRead(BTN_MODE) == LOW) delay(10);
+      delay(40); // Chống dội lúc nhả nút
+    }
   }
 }
 
